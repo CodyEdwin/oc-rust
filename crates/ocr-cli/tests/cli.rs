@@ -290,6 +290,58 @@ async fn version_help_agents_and_configurable_user_name() {
 }
 
 #[tokio::test]
+async fn piped_output_closed_early_exits_without_broken_pipe_panic() {
+    // More than a pipe buffer (>64 KiB) guarantees the writer blocks and then gets EPIPE
+    // when the consumer closes early, exactly like `ocr models --json | head`.
+    let mut items = Vec::new();
+    for index in 0..1500 {
+        items.push(json!({
+            "id": format!("model-{index}"),
+            "name": format!("Model {index} {}", "x".repeat(60)),
+            "recommended_api": "chat-completions",
+            "api": {"chat-completions": {}},
+            "limit": {"context": 100000, "output": 10000},
+            "capabilities": {"tools": {"supported": true}}
+        }));
+    }
+    let body = json!({"object": "list", "data": items}).to_string();
+    let mock = start_mock(Arc::new(move |req| {
+        if req.path == "/v1/models" {
+            (200, "application/json".into(), body.clone())
+        } else {
+            (404, "application/json".into(), "{}".into())
+        }
+    }))
+    .await;
+    let ws = Workspace::new();
+    let mut child = ws
+        .command(&["models", "--json"], &[("OCR_GO_BASE_URL", &mock.base)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the read end after the child has started producing output.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(child.stdout.take());
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes).await;
+        stderr_text = String::from_utf8_lossy(&bytes).to_string();
+    }
+    let status = child.wait().await.unwrap();
+    assert!(
+        !stderr_text.contains("Broken pipe") && !stderr_text.contains("panicked"),
+        "piped output must not panic: {stderr_text}"
+    );
+    assert_ne!(
+        status.code(),
+        Some(101),
+        "Rust panic exit code observed: {stderr_text}"
+    );
+}
+
+#[tokio::test]
 async fn models_lists_live_mock_go_catalog_and_json() {
     let mock = start_mock(Arc::new(|req| {
         if req.path == "/v1/models" {

@@ -259,8 +259,23 @@ impl Setup {
     }
 }
 
+/// Rust ignores `SIGPIPE` by default, which turns `ocr ... | head` into a panic when the
+/// reader closes early. Restore the Unix default so pipelines end quietly like normal CLIs.
+#[cfg(unix)]
+fn restore_sigpipe_default() {
+    // SAFETY: setting a signal disposition to SIG_DFL is async-signal-safe and done once
+    // before any threads, tasks or handlers are started.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe_default() {}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    restore_sigpipe_default();
     let cli = Cli::parse();
     if let Err(error) = execute(cli).await {
         eprintln!("error: {error:#}");

@@ -1080,6 +1080,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "libc",
  "ocr-agent",
  "ocr-auth",
  "ocr-config",
