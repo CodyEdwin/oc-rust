@@ -159,7 +159,9 @@ ocr models --json --refresh
 | Mouse wheel | Scroll the conversation (3 lines per notch) |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the top / return to live follow at the bottom |
 | `Ctrl+B` | Toggle the optional session/memory sidebar (hidden by default) |
+| `Ctrl+W` | Delete the word before the cursor |
 | `Ctrl+U` | Clear input |
+| `Backspace` | Delete before cursor (also accepts `Ctrl+H`, `0x7f`, `0x08`; key repeat works) |
 | `Ctrl+C` | Cancel a running turn, or quit when idle |
 | `Ctrl+D` | Quit when input is empty |
 | `y` / `Enter` / `n` / `Esc` | Allow / deny the permission modal |

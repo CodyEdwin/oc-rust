@@ -105,7 +105,10 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
             }
             maybe_event = events.next() => {
                 match maybe_event {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                    // Handle key repeat as well as press so holding Backspace/arrows repeats smoothly.
+                    Some(Ok(Event::Key(key)))
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
                         app.handle_key(key).await?;
                     }
                     Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
@@ -451,6 +454,26 @@ impl App {
         }
     }
 
+    /// Delete one character before the cursor (Backspace semantics).
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+    }
+
+    /// Delete the word before the cursor (Ctrl+W / Alt+Backspace style editing).
+    fn delete_word(&mut self) {
+        while self.cursor > 0 && self.input[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+        while self.cursor > 0 && !self.input[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+    }
+
     /// Scroll the conversation up by `lines`, leaving follow mode if needed.
     fn scroll_up(&mut self, lines: usize) {
         let base = if self.follow {
@@ -521,6 +544,10 @@ impl App {
                     self.quit = true;
                 }
             }
+            // Backspace variants: standard DEL, raw 0x7f/0x08 chars, and terminals that send Ctrl+H.
+            KeyCode::Backspace | KeyCode::Char('\u{7f}') | KeyCode::Char('\u{8}') => self.backspace(),
+            KeyCode::Char('h') if ctrl => self.backspace(),
+            KeyCode::Char('w') if ctrl => self.delete_word(),
             KeyCode::Char('u') if ctrl => {
                 self.input.clear();
                 self.cursor = 0;
@@ -563,12 +590,6 @@ impl App {
             KeyCode::End => self.cursor = self.input.len(),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
-            KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.input.remove(self.cursor);
-                }
-            }
             KeyCode::Delete => {
                 if self.cursor < self.input.len() {
                     self.input.remove(self.cursor);
@@ -2510,7 +2531,8 @@ Verbose view is ON by default, matching OpenCode: every reasoning/thinking token
 formatted tool cards (edit/write show colored diffs) and complete tool outputs stream into the chat.
 Use /verbose off for compact previews.
 Keys: Enter send · Esc cancel turn/clear input · PgUp/PgDn · ↑/↓ (Shift=10) · mouse wheel scroll chat ·
-Ctrl+Home top · Ctrl+End follow bottom · Ctrl+U clear input · Ctrl+C cancel/quit · Ctrl+D quit
+Ctrl+Home top · Ctrl+End follow bottom · Ctrl+W delete word · Ctrl+U clear input · Ctrl+C cancel/quit · Ctrl+D quit
+Backspace accepts standard Backspace, Ctrl+H, 0x7f and 0x08 so every terminal can delete text.
 When scrolled up, the conversation title shows how many lines below the live end you are.
 Permission modal: y/Enter allow · n/Esc deny · Ctrl+C deny & cancel.";
 
@@ -2694,6 +2716,42 @@ mod tests {
         app.handle_key(key(KeyCode::Char('!'))).await.unwrap();
         let text = render_text(&mut app, 100, 24);
         assert!(text.contains("helX!▌"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.input.is_empty());
+
+        // Backspace must work for every terminal encoding: KeyCode::Backspace, Ctrl+H,
+        // raw DEL (0x7f) and raw BS (0x08), plus Ctrl+W word deletion.
+        for ch in "abc".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "ab");
+        app.handle_key(key(KeyCode::Char('\u{7f}'))).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "a");
+        app.handle_key(key(KeyCode::Char('\u{8}'))).await.unwrap();
+        assert!(app.input.is_empty());
+        for ch in "hello world".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "hello ");
+        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "hello");
+        // Simulate key-repeat semantics by feeding a Repeat event through the same handler.
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "hell");
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
             .await
             .unwrap();
