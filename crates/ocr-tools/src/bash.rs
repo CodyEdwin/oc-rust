@@ -18,10 +18,10 @@ pub struct BashTool;
 #[async_trait]
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
-        "bash"
+        "shell"
     }
     fn description(&self) -> &'static str {
-        "Run a shell command in the workspace with `<shell> -c` (default `sh -c`, configurable via `shell` or OCR_SHELL). Returns the exit code and combined stdout/stderr. Commands are killed after timeout seconds (default 120, max 600)."
+        "Run a shell command in the workspace with `<shell> -c`: the user's login shell ($SHELL, e.g. rsh), a config `shell` or OCR_SHELL override, or `sh`. Returns the exit code and combined stdout/stderr. Commands are killed after timeout seconds (default 120, max 600)."
     }
     fn parameters(&self) -> Value {
         json!({

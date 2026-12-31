@@ -317,7 +317,7 @@ async fn autopilot_streams_runs_write_tool_replays_result_and_persists_session()
         "read",
         "write",
         "edit",
-        "bash",
+        "shell",
         "glob",
         "grep",
         "list",
@@ -403,7 +403,7 @@ async fn read_only_explore_agent_still_gets_memory_tool_and_can_remember() {
         !tool_names.contains(&"write"),
         "explore must remain read-only: {tool_names:?}"
     );
-    assert!(!tool_names.contains(&"bash"));
+    assert!(!tool_names.contains(&"shell") && !tool_names.contains(&"bash"));
     // The second call sees the memory tool result.
     let second = requests[1].body["messages"].as_array().unwrap();
     let tool_msg = second.iter().find(|m| m["role"] == "tool").unwrap();
@@ -452,7 +452,7 @@ async fn build_agent_asks_permission_and_denial_is_fed_back_to_model() {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     sse(&[
-                        &tool_call_chunk("call_bash_1", "bash", r#"{"command":"touch should_not_exist"}"#),
+                        &tool_call_chunk("call_bash_1", "shell", r#"{"command":"touch should_not_exist"}"#),
                         "[DONE]",
                     ])
                 } else {
@@ -486,7 +486,7 @@ async fn build_agent_asks_permission_and_denial_is_fed_back_to_model() {
     assert!(outcome.text.contains("denied"));
     let seen = approver.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].tool, "bash");
+    assert_eq!(seen[0].tool, "shell");
     assert_eq!(seen[0].target, "touch should_not_exist");
     assert!(!rt.workspace().join("should_not_exist").exists());
     let requests: Vec<Request> = captured
@@ -508,7 +508,7 @@ async fn build_agent_asks_permission_and_denial_is_fed_back_to_model() {
     // The session kept the failed tool part for transparency.
     let loaded = rt.load_session(&session.meta.id).unwrap();
     let (_, name, _, output, error) = loaded.messages[1].tools().next().unwrap();
-    assert_eq!(name, "bash");
+    assert_eq!(name, "shell");
     assert!(output.is_none());
     assert!(error.unwrap().contains("permission denied"));
 }
@@ -530,7 +530,7 @@ async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tool
                 }
                 calls.fetch_add(1, Ordering::SeqCst);
                 sse(&[
-                    &tool_call_chunk("c", "bash", r#"{"command":"echo hi"}"#),
+                    &tool_call_chunk("c", "shell", r#"{"command":"echo hi"}"#),
                     "[DONE]",
                 ])
             }
@@ -552,7 +552,7 @@ async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tool
     // Explicit deny must survive autopilot's auto-approve and step-limit wrap-up.
     let mut rules = std::collections::BTreeMap::new();
     rules.insert(
-        "bash".to_string(),
+        "shell".to_string(),
         ocr_config::PermissionRule::Action(ocr_config::PermissionAction::Deny),
     );
     let config = Config {
@@ -622,7 +622,7 @@ async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tool
         tool_msg["content"]
             .as_str()
             .unwrap()
-            .contains("permission denied for bash"),
+            .contains("permission denied for shell"),
         "{tool_msg}"
     );
     // The wrap-up answer was persisted as the final assistant message; no Error event was emitted.

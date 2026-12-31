@@ -205,10 +205,15 @@ impl Config {
         }
     }
 
-    /// Shell command prefix for the `bash` tool and child shells.
+    /// Shell executable for the shell tool and child commands.
     ///
-    /// Resolution order: `OCR_SHELL`, then config `shell`, then the `sh` default.
-    /// The returned value is the executable name or path to spawn with `-c`.
+    /// Resolution order (matches upstream OpenCode's shell resolver):
+    /// 1. `OCR_SHELL` — explicit `ocr` override.
+    /// 2. config `shell` (OpenCode's `config.shell` key).
+    /// 3. `$SHELL` — the user's login shell (`rsh`, `zsh`, `bash`, ...).
+    /// 4. `sh` — POSIX fallback when no shell is configured.
+    ///
+    /// Returns the executable name or path to spawn with `-c`.
     pub fn shell_executable(&self) -> String {
         if let Ok(value) = std::env::var("OCR_SHELL") {
             let trimmed = value.trim();
@@ -216,12 +221,17 @@ impl Config {
                 return trimmed.to_string();
             }
         }
-        self.shell
-            .as_deref()
-            .map(str::trim)
+        if let Some(configured) = self.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return configured.to_string();
+        }
+        if let Some(login) = std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or("sh")
-            .to_string()
+        {
+            return login;
+        }
+        "sh".to_string()
     }
 }
 
@@ -418,5 +428,36 @@ mod tests {
             cfg.keybinds.get("agent.list").map(String::as_str),
             Some("<leader>g")
         );
+    }
+
+    /// Shell resolution: config `shell` wins over `$SHELL`, and an empty config
+    /// falls back to `$SHELL` (the user's login shell, e.g. rsh) then `sh`.
+    #[test]
+    fn shell_executable_prefers_config_then_shell_env_then_sh() {
+        // Config shell always wins when set.
+        let cfg = Config {
+            shell: Some("rsh".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.shell_executable(), "rsh");
+
+        // With no config shell, $SHELL supplies the login shell.
+        let saved_shell = std::env::var("SHELL").ok();
+        std::env::set_var("SHELL", "/usr/local/bin/rsh");
+        let empty = Config::default();
+        assert_eq!(empty.shell_executable(), "/usr/local/bin/rsh");
+
+        // No config and no $SHELL falls back to sh.
+        std::env::remove_var("SHELL");
+        // Only assert the fallback when OCR_SHELL is also unset in this process.
+        if std::env::var("OCR_SHELL").is_err() {
+            assert_eq!(Config::default().shell_executable(), "sh");
+        }
+
+        // Restore the environment for other tests in this binary.
+        match saved_shell {
+            Some(value) => std::env::set_var("SHELL", value),
+            None => std::env::remove_var("SHELL"),
+        }
     }
 }

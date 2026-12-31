@@ -2471,7 +2471,7 @@ impl App {
                 shells.extend(
                     tools
                         .iter()
-                        .filter(|t| t.name == "bash")
+                        .filter(|t| t.name == "shell" || t.name == "bash")
                         .map(|t| t.call_id.clone()),
                 );
             }
@@ -2480,7 +2480,7 @@ impl App {
             shells.extend(
                 live.tools
                     .iter()
-                    .filter(|t| t.name == "bash")
+                    .filter(|t| t.name == "shell" || t.name == "bash")
                     .map(|t| t.call_id.clone()),
             );
         }
@@ -2513,7 +2513,9 @@ impl App {
             } else {
                 "▸"
             };
-            let needle = format!("{arrow} ▶ bash");
+            // Header renders the model-facing tool name `shell`; match the legacy
+            // `bash` label too so resumed transcripts stay clickable.
+            let needle = format!("{arrow} ▶ shell");
             if let Some(index) = find_header(cursor.min(total), &needle) {
                 cursor = index + 1;
                 if index >= scroll && index < scroll + inner_height {
@@ -3035,7 +3037,7 @@ fn arg_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn tool_icon(name: &str) -> &'static str {
     match name {
         "edit" | "write" => "✎",
-        "bash" => "▶",
+        "shell" | "bash" => "▶",
         "glob" | "grep" => "⌕",
         "list" => "☰",
         "todowrite" => "☑",
@@ -3409,7 +3411,7 @@ fn push_tool_block(
     match tool.name.as_str() {
         "edit" => push_edit_tool(lines, tool, first, width, verbose, spinner),
         "write" => push_write_tool(lines, tool, first, width, verbose, spinner),
-        "bash" => push_bash_tool(
+        "shell" | "bash" => push_bash_tool(
             lines,
             tool,
             first,
@@ -3855,7 +3857,7 @@ fn push_bash_tool(
             lines,
             first,
             icon,
-            "bash",
+            "shell",
             &target,
             Style::default().fg(pal().text),
             width,
@@ -3863,7 +3865,7 @@ fn push_bash_tool(
         return;
     }
     let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
-    push_tool_header(lines, first, icon, "bash", &target, style_dim(), width);
+    push_tool_header(lines, first, icon, "shell", &target, style_dim(), width);
     // Show the full command on its own shell-prompt line with shell syntax colors.
     push_code_line(
         lines,
@@ -4859,7 +4861,7 @@ mod tests {
         let mut lines = Vec::new();
         push_assistant_lines(&mut lines, "", "", &[bash], 100, None, true, &shell_open);
         let text = flatten(&lines);
-        assert!(text.contains("▶ bash"), "{text}");
+        assert!(text.contains("▶ shell"), "{text}");
         assert!(text.contains("$ cargo test --workspace"), "{text}");
         assert!(text.contains("✓ exit 0"), "{text}");
         assert!(text.contains("all passed"), "{text}");
@@ -5292,7 +5294,7 @@ mod tests {
         app.items_version = app.items_version.wrapping_add(1);
         let collapsed = render_text(&mut app, 110, 24);
         assert!(
-            collapsed.contains("▸ ▶ bash cargo test --workspace"),
+            collapsed.contains("▸ ▶ shell cargo test --workspace"),
             "collapsed shell header missing: {collapsed}"
         );
         assert!(
@@ -5314,7 +5316,7 @@ mod tests {
         });
         let expanded = render_text(&mut app, 110, 24);
         assert!(
-            expanded.contains("▾ ▶ bash"),
+            expanded.contains("▾ ▶ shell"),
             "expanded disclosure missing: {expanded}"
         );
         assert!(

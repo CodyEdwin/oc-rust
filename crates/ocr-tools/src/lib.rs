@@ -194,10 +194,13 @@ impl ToolRegistry {
         args: serde_json::Value,
         ctx: &ToolContext<'_>,
     ) -> Result<String, ToolError> {
+        // The model-facing tool is `shell` (upstream OpenCode); `bash` remains accepted
+        // so existing tests, configs and resumed transcripts keep working.
+        let canonical = if name == "bash" { "shell" } else { name };
         let tool = self
             .tools
             .iter()
-            .find(|tool| tool.name() == name)
+            .find(|tool| tool.name() == canonical)
             .ok_or_else(|| ToolError::Invalid(format!("unknown tool `{name}`")))?;
         let target = tool.permission_target(&args);
         let rule = ctx.permissions.action(name, &target);

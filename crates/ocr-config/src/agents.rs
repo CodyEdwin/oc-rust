@@ -19,7 +19,7 @@ pub const ALL_TOOLS: &[&str] = &[
     "read",
     "write",
     "edit",
-    "bash",
+    "shell",
     "glob",
     "grep",
     "list",
@@ -32,7 +32,7 @@ pub const ALL_TOOLS: &[&str] = &[
 /// Read-only tools shared by planning and review agents.
 const READ_ONLY: &[&str] = &["read", "glob", "grep", "list", "webfetch"];
 const READ_ONLY_LIFECYCLE: &[&str] = &["read", "glob", "grep", "list", "webfetch", "lifecycle"];
-const SHELL_LIFECYCLE: &[&str] = &["read", "glob", "grep", "list", "bash", "webfetch", "lifecycle"];
+const SHELL_LIFECYCLE: &[&str] = &["read", "glob", "grep", "list", "shell", "webfetch", "lifecycle"];
 
 /// An agent definition: prompt, model override, allowed tools and permission mode.
 #[derive(Clone, Debug, Serialize, Deserialize)]

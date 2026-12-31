@@ -29,8 +29,10 @@ All notable changes to `ocr` are documented here. The format follows
 - Prompt history on `Up`/`Down`, a `/` command completion popup, bundled OpenCode
   themes (`theme.rs`), configurable `keybinds` (palette `ctrl+p`, agent cycle
   `shift+tab`, leader chords), the command palette and agent/model/session/theme
-  picker dialogs, a configurable shell for the `bash` tool (`shell` config key or
-  `OCR_SHELL`, e.g. `rsh`), and humanized read-tool pagination notes.
+  picker dialogs, and humanized read-tool pagination notes.
+- The shell tool is now named `shell` like upstream OpenCode (`bash` stays
+  accepted as a config/permission/transcript alias) and runs `$SHELL` by default
+  (Cody's login shell `rsh`), with `OCR_SHELL` and config `shell` overrides.
 - `issue` tool (available to every agent) plus `ocr issues
   list|show|report|update|resolve|reopen`: agents report problems they hit with
   upstream OpenCode itself into a durable `<data>/issues.json` tracker (deduped

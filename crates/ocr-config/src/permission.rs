@@ -77,7 +77,9 @@ impl PermissionConfig {
         for tool in ["read", "glob", "grep", "list", "todowrite", "memory", "lifecycle"] {
             rules.insert(tool.to_string(), PermissionRule::Action(PermissionAction::Allow));
         }
-        for tool in ["write", "edit", "bash", "webfetch"] {
+        // `shell` is the model-facing tool name (upstream OpenCode); the legacy
+        // `bash` name is still accepted in configs and resolved by `action()`.
+        for tool in ["write", "edit", "shell", "bash", "webfetch"] {
             rules.insert(tool.to_string(), PermissionRule::Action(PermissionAction::Ask));
         }
         Self { rules }
@@ -99,6 +101,18 @@ impl PermissionConfig {
         }
         if tool == "write" {
             if let Some(rule) = self.rules.get("edit") {
+                return rule.resolve(target);
+            }
+        }
+        // `shell` and its legacy `bash` name share one rule so both old and new
+        // configs (and the security defaults) apply to the same tool.
+        let alias = match tool {
+            "shell" => Some("bash"),
+            "bash" => Some("shell"),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            if let Some(rule) = self.rules.get(alias) {
                 return rule.resolve(target);
             }
         }
