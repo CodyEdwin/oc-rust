@@ -122,15 +122,22 @@ with `OCR_GO_BASE_URL` or `provider.opencode-go.options.baseURL`.
 ## Quick start
 
 ```sh
-# Interactive TUI in the current project (or just `ocr`)
-ocr tui
+# Interactive TUI in the current project — just `ocr` or `ocr tui`.
+# Opening it in a directory automatically loads that directory's latest session
+# with the whole chat visible right away (like reopening OpenCode).
+ocr
+
+# Start fresh instead of resuming this directory's latest chat
+ocr tui --new
+ocr --new --agent plan
 
 # Headless run: streams the answer to stdout, tool activity to stderr
 ocr run "Explain this repository and list the crates"
 
-# Resume the latest session for this directory
+# Resume the latest session for this directory (also the TUI default)
 ocr run --continue "Now add a test for the parser"
 ocr tui --continue
+ocr tui --session ses_...          # pick a specific session
 
 # Pick an agent or model explicitly
 ocr tui --agent plan --model opencode-go/deepseek-v4.1-pro
@@ -151,14 +158,38 @@ ocr models --json --refresh
 | `↑` / `↓` | Scroll the conversation by 3 lines (`Shift` = 10) |
 | Mouse wheel | Scroll the conversation (3 lines per notch) |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the top / return to live follow at the bottom |
+| `Ctrl+B` | Toggle the optional session/memory sidebar (hidden by default) |
 | `Ctrl+U` | Clear input |
 | `Ctrl+C` | Cancel a running turn, or quit when idle |
 | `Ctrl+D` | Quit when input is empty |
 | `y` / `Enter` / `n` / `Esc` | Allow / deny the permission modal |
 
 The bottom status bar always shows the current workspace directory: next to `Ready`
-when idle (`Ready · /path/to/project · model · agent · verbose`) and as
+when idle (`● Ready · /path/to/project · model`) and as
 `Working in /path/to/project` while a turn runs. `$HOME` is abbreviated to `~`.
+
+### OpenCode-inspired design
+
+The TUI follows OpenCode's dark theme and layout from its source (`opencode` theme):
+
+- **Top bar**: blue `OC` badge, session title, live token count and short session
+  id. While a turn is running a blue **title shimmer sweeps across the title**;
+  when scrolled back it also shows `↑ N lines below`.
+- **Clean canvas**: near-black background, centered readable conversation column
+  (max ~116 columns), no heavy chat box. User prompts sit in **raised charcoal
+  cards with a blue left accent bar**, exactly like OpenCode's prompt blocks.
+- **Composer**: raised charcoal prompt box with a blue left border, bright block
+  cursor, `Ask anything…` placeholder, and an OpenCode-style meta row:
+  `Autopilot  Deepseek V4.1 Flash  OpenCode`.
+- **Syntax-highlighted code cards**: `✎ edit` diffs and `✎ write` previews use the
+  OpenCode palette (teal additions `#4fd6be`, red removals `#c53b53`, blue
+  keywords, orange numbers, teal strings, muted italic comments), and `▸ read`
+  results keep dim line numbers with highlighted Rust/JS/Python/etc. source.
+- **OpenCode animations**: braille spinner, animated thinking ellipsis, title
+  shimmer while working, live token counter, and a slim scrollbar thumb that moves
+  as you scroll.
+- **Sidebar** (hidden by default to match the clean canvas; `Ctrl+B` toggles):
+  session summary, project memory and recent sessions on a raised charcoal panel.
 
 Slash commands: `/help`, `/new`, `/agent [name]`, `/model [provider/model]`,
 `/sessions`, `/title [text]`, `/usage`, `/verbose [on|off]`,

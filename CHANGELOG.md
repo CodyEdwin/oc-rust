@@ -33,12 +33,18 @@ First public release. Author: **Cody Reichenbach**.
 - **Sessions**: compact JSON metadata + JSONL transcripts, local titles, token
   accounting, resume, list/show/rename/delete/export, per-session `stats`.
 - **Interfaces**: `ocr run` headless streaming and `ocr tui` interactive ratatui UI
-  with verbose-by-default full thinking + full tool output, formatted tool cards
-  (colored LCS diffs for edit, green `+` previews for write, `$`/exit badges for
-  bash), workspace path next to `Ready` and while working, mouse-wheel / ↑↓ / PgUp
-  PgDn / Ctrl+Home+End scrolling with a `↑ N lines below` indicator, permission
-  modal, slash commands, and clean SIGPIPE handling for piped output. Also `auth`,
-  `models`, `sessions`, `stats`, `agents`.
+  redesigned after OpenCode's dark theme and layout: `OC` badge top bar with title
+  shimmer while working, near-black canvas with centered column, raised user prompt
+  cards with blue accent bars, raised composer with cursor/placeholder/agent-model
+  meta row, optional Ctrl+B sidebar, animated spinner/thinking dots, slim scrollbar,
+  verbose-by-default full thinking + full tool output. Formatted tool cards include
+  syntax-highlighted LCS edit diffs (teal added, red removed, blue keywords, orange
+  numbers, teal strings, dim comments), syntax-highlighted write previews and read
+  results with dim line numbers, `$`/exit badges for bash, and clean mouse-wheel /
+  ↑↓ / PgUp/PgDn / Ctrl+Home+End scrolling with a `↑ N lines below` indicator.
+  Opening `ocr` / `ocr tui` in a directory automatically loads that directory's
+  latest session with the entire chat history immediately (`--new` starts fresh,
+  `--session ID` picks one). Also `auth`, `models`, `sessions`, `stats`, `agents`.
 - **Rust-only tooling**: `cargo xtask build|check|bench-memory`; no Python or
   shell helper scripts. `AGENTS.md` records the rule for every AI contributor:
   Rust for build/debug tooling, C where comfortable, Gradle/Groovy for Java.

@@ -101,9 +101,12 @@ pub struct TuiArgs {
     /// Resume a specific session id.
     #[arg(long, short = 's')]
     pub session: Option<String>,
-    /// Continue the latest session for this directory.
+    /// Continue the latest session for this directory (default when opening the TUI).
     #[arg(long = "continue", short = 'c')]
     pub r#continue: bool,
+    /// Force a fresh session instead of resuming this directory's latest chat.
+    #[arg(long, short = 'n')]
+    pub new: bool,
     /// Auto-approve ask permissions.
     #[arg(long)]
     pub auto: bool,
@@ -316,31 +319,48 @@ async fn execute(cli: Cli) -> Result<()> {
 
 async fn execute_tui(args: TuiArgs) -> Result<()> {
     let setup = Setup::load()?;
-    let requested_agent = args
-        .agent
-        .clone()
-        .unwrap_or_else(|| setup.config.selected_agent());
+    let configured_agent = setup.config.selected_agent();
     let runtime = setup.runtime()?;
-    // Validate the agent early for a clear error before touching the terminal.
-    runtime.resolve_agent(&requested_agent)?;
-    let session = if let Some(id) = &args.session {
-        runtime.load_session(id).map_err(|e| anyhow::anyhow!("{e}"))?
-    } else if args.r#continue {
-        match runtime.session_store().latest_for(runtime.workspace()) {
-            Some(meta) => runtime
-                .load_session(&meta.id)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
-            None => runtime
-                .create_session(&requested_agent, args.model.as_deref())
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
-        }
+    let explicit_agent = args.agent.clone().filter(|a| !a.trim().is_empty());
+    if let Some(agent) = &explicit_agent {
+        // Validate the agent early for a clear error before touching the terminal.
+        runtime.resolve_agent(agent)?;
+    }
+
+    // Opening `ocr` / `ocr tui` in a directory resumes its latest session so the whole
+    // conversation loads immediately; `--new` starts fresh and `--session ID` picks one.
+    let (session, agent) = if let Some(id) = &args.session {
+        let session = runtime.load_session(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let agent = explicit_agent
+            .or_else(|| session.meta.agent.clone())
+            .filter(|a| runtime.resolve_agent(a).is_ok())
+            .unwrap_or(configured_agent);
+        (session, agent)
+    } else if args.new {
+        let agent = explicit_agent.unwrap_or(configured_agent);
+        let session = runtime
+            .create_session(&agent, args.model.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        (session, agent)
+    } else if let Some(meta) = runtime.session_store().latest_for(runtime.workspace()) {
+        let session = runtime
+            .load_session(&meta.id)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let agent = explicit_agent
+            .or_else(|| meta.agent.clone())
+            .filter(|a| runtime.resolve_agent(a).is_ok())
+            .unwrap_or(configured_agent);
+        (session, agent)
     } else {
-        runtime
-            .create_session(&requested_agent, args.model.as_deref())
-            .map_err(|e| anyhow::anyhow!("{e}"))?
+        let agent = explicit_agent.unwrap_or(configured_agent);
+        let session = runtime
+            .create_session(&agent, args.model.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        (session, agent)
     };
+
     let options = ocr_tui::TuiOptions {
-        agent: requested_agent,
+        agent,
         model: args.model.clone(),
         auto_approve: args.auto.then_some(true),
     };

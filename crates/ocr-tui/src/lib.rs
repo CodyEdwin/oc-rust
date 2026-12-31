@@ -49,8 +49,21 @@ pub enum TuiError {
 }
 
 const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
-const SIDEBAR_WIDTH: u16 = 30;
+const SIDEBAR_WIDTH: u16 = 34;
 const MAX_NOTICES: usize = 12;
+
+// OpenCode-inspired dark palette (from upstream's opencode theme: near-black canvas,
+// raised charcoal surfaces, blue accent, teal additions and red removals).
+const BG: Color = Color::Rgb(15, 15, 15);
+const RAISED: Color = Color::Rgb(30, 30, 30);
+const RAISED_HIGH: Color = Color::Rgb(42, 42, 42);
+const TEXT: Color = Color::Rgb(238, 238, 238);
+const MUTED: Color = Color::Rgb(154, 154, 154);
+const MUTED_DIM: Color = Color::Rgb(122, 122, 130);
+const ACCENT: Color = Color::Rgb(96, 165, 250);
+const WARN: Color = Color::Rgb(245, 167, 66);
+const ADDED: Color = Color::Rgb(79, 214, 190);
+const REMOVED: Color = Color::Rgb(197, 59, 83);
 
 /// Run the interactive UI until the user quits.
 pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOptions) -> Result<(), TuiError> {
@@ -241,6 +254,10 @@ struct App {
     turn_usage: Option<TokenTotals>,
     /// When true (default), render full thinking and full tool input/output.
     verbose: bool,
+    /// Hide the session/memory sidebar by default to keep the canvas clean like OpenCode; Ctrl+B toggles it.
+    show_sidebar: bool,
+    /// How many lines the view is scrolled above the live bottom (shown in the top bar).
+    scroll_below: usize,
 }
 
 impl App {
@@ -275,6 +292,8 @@ impl App {
             sidebar_sessions: Vec::new(),
             turn_usage: None,
             verbose: true,
+            show_sidebar: false,
+            scroll_below: 0,
             session,
         };
         app.items = build_items(&app.session, &app.session.messages);
@@ -505,6 +524,12 @@ impl App {
             KeyCode::Char('u') if ctrl => {
                 self.input.clear();
                 self.cursor = 0;
+            }
+            KeyCode::Char('b') if ctrl => {
+                self.show_sidebar = !self.show_sidebar;
+                if self.show_sidebar {
+                    self.refresh_sidebar();
+                }
             }
             KeyCode::Esc => {
                 if self.running {
@@ -928,57 +953,120 @@ impl App {
 
     fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        // OpenCode-style near-black canvas everywhere.
+        frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+        if area.width < 24 || area.height < 8 {
+            let msg = "terminal too small — resize to at least 24x8";
+            frame.render_widget(
+                Paragraph::new(Span::styled(msg, Style::default().fg(MUTED))),
+                area,
+            );
+            return;
+        }
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(3),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(1),
             ])
             .split(area);
-        self.render_header(frame, chunks[0]);
 
+        // The sidebar is hidden by default (clean OpenCode canvas); Ctrl+B shows it on wide terminals.
+        let sidebar = self.show_sidebar && area.width >= 100;
         let main = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints(if area.width >= 100 {
+            .constraints(if sidebar {
                 vec![Constraint::Min(40), Constraint::Length(SIDEBAR_WIDTH)]
             } else {
                 vec![Constraint::Min(20)]
             })
             .split(chunks[1]);
+        // Chat first so the top bar knows how far the view is scrolled from the live bottom.
         self.render_chat(frame, main[0]);
-        if main.len() > 1 {
+        if sidebar && main.len() > 1 {
             self.render_sidebar(frame, main[1]);
         }
-        self.render_input(frame, chunks[2]);
-        self.render_status(frame, chunks[3]);
+        self.render_header(frame, chunks[0]);
+        self.render_composer(frame, chunks[2]);
+        self.render_footer(frame, chunks[3]);
         if self.pending_approval.is_some() {
             self.render_approval(frame, area);
         }
     }
 
     fn render_header(&self, frame: &mut Frame<'_>, area: Rect) {
-        let theme = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-        let text = " ocr · OpenCode in Rust";
-        let right = format!("agent: {} · model: {} ", self.agent_label(), self.model_label());
-        let right = truncate(
-            &right,
-            area.width.saturating_sub(text.width() as u16 + 2) as usize,
+        let rect = Rect {
+            x: area.x + 1,
+            y: area.y,
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let badge = Span::styled(
+            " OC ",
+            Style::default().bg(ACCENT).fg(BG).add_modifier(Modifier::BOLD),
         );
-        let used = UnicodeWidthStr::width(text) + UnicodeWidthStr::width(right.as_str());
-        let pad = (area.width as usize).saturating_sub(used);
-        let line = Line::from(vec![
-            Span::styled(text, theme),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right, Style::default().fg(Color::DarkGray)),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        let mut title = truncate(&self.session.meta.title, 48);
+        if self.scroll_below > 0 {
+            title.push_str(&format!("  ↑ {} lines below", self.scroll_below));
+        }
+        let right = format!(
+            "{} tokens · {} ",
+            self.session.meta.tokens.total(),
+            self.session.meta.short_id()
+        );
+        let fixed = 5 + UnicodeWidthStr::width(right.as_str());
+        let title_width = (rect.width as usize).saturating_sub(fixed).max(8);
+        let shown_title = truncate(&title, title_width);
+        let mut spans: Vec<Span<'static>> = vec![badge, Span::raw(" ")];
+        if self.running && self.scroll_below == 0 {
+            // OpenCode-style title shimmer: a blue highlight sweeps across the title while working.
+            for (index, ch) in shown_title.chars().enumerate() {
+                let pulse = (index + self.spinner * 2) % 16 < 3;
+                let style = if pulse {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+                };
+                spans.push(Span::styled(ch.to_string(), style));
+            }
+        } else {
+            spans.push(Span::styled(
+                shown_title,
+                Style::default()
+                    .fg(if self.scroll_below > 0 { WARN } else { TEXT })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let used = UnicodeWidthStr::width(
+            spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .as_str(),
+        ) + UnicodeWidthStr::width(right.as_str());
+        let pad = (rect.width as usize).saturating_sub(used);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(right, Style::default().fg(MUTED_DIM)));
+        frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     }
 
     fn render_chat(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let inner_width = area.width.saturating_sub(2).max(10) as usize;
-        let inner_height = area.height.saturating_sub(2).max(1) as usize;
+        // Centered content column (max ~116 cols incl. margins), like OpenCode's readable chat column.
+        let column = area.width.min(116);
+        let column_x = area.x + (area.width.saturating_sub(column)) / 2;
+        let inner_width = column.saturating_sub(4).max(10) as usize;
+        let inner_height = area.height.max(1) as usize;
+        let content = Rect {
+            x: column_x + 2,
+            y: area.y,
+            width: inner_width.min(u16::MAX as usize) as u16,
+            height: area.height,
+        };
+
+        // Fill the chat column with raised panels for user prompts. A subtle darker gutter on the
+        // right edge acts as a scrollbar thumb.
         let mut lines: Vec<Line<'static>> = Vec::new();
         for item in &self.items {
             push_item_lines(&mut lines, item, inner_width, self.verbose);
@@ -999,96 +1087,165 @@ impl App {
         if scroll >= max_scroll {
             self.follow = true;
         }
-        // Show how far the view is scrolled back from the live bottom of the conversation.
-        let below = max_scroll.saturating_sub(scroll);
-        let base_title = truncate(&self.session.meta.title, 36);
-        let title = if below > 0 {
-            format!(" Conversation · {base_title} · ↑ {below} lines below · PgUp/↑/wheel ")
-        } else {
-            format!(" Conversation · {base_title} ")
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                title,
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            ));
-        let paragraph = Paragraph::new(Text::from(lines))
-            .block(block)
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0));
-        frame.render_widget(paragraph, area);
+        self.scroll_below = max_scroll.saturating_sub(scroll);
+        let paragraph = Paragraph::new(Text::from(lines)).scroll((scroll.min(u16::MAX as usize) as u16, 0));
+        frame.render_widget(paragraph, content);
+
+        // Thin scrollbar on the right of the chat area when the conversation overflows.
+        if max_scroll > 0 && area.height > 2 {
+            let track_x = column_x + column.saturating_sub(1);
+            let thumb_height = ((inner_height * inner_height) / total.max(1)).max(1) as u16;
+            let travel = area.height.saturating_sub(thumb_height);
+            let offset = if max_scroll == 0 {
+                0
+            } else {
+                ((scroll as u64 * travel as u64) / max_scroll as u64) as u16
+            };
+            let thumb = Rect {
+                x: track_x,
+                y: area.y + offset,
+                width: 1,
+                height: thumb_height.min(area.height),
+            };
+            frame.render_widget(Block::default().style(Style::default().bg(RAISED_HIGH)), thumb);
+        }
     }
 
     fn render_sidebar(&self, frame: &mut Frame<'_>, area: Rect) {
+        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), area);
+        let inner = Rect {
+            x: area.x + 2,
+            y: area.y + 1,
+            width: area.width.saturating_sub(4),
+            height: area.height.saturating_sub(2),
+        };
+        let heading = Style::default().fg(MUTED).add_modifier(Modifier::BOLD);
+        let w = inner.width as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let heading = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-        lines.push(Line::from(Span::styled("Session", heading)));
-        lines.push(Line::from(format!(" {}", self.session.meta.short_id())));
-        lines.push(Line::from(format!(" msgs: {}", self.session.meta.message_count)));
-        let tokens = self.session.meta.tokens.total();
-        lines.push(Line::from(format!(" tokens: {tokens}")));
+        for wrapped in wrap_text(&self.session.meta.title, w) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            self.session.meta.short_id().to_string(),
+            Style::default().fg(MUTED_DIM),
+        )));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Memory", heading)));
+        lines.push(Line::from(Span::styled("SESSION", heading)));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} messages · {} tokens",
+                self.session.meta.message_count,
+                self.session.meta.tokens.total()
+            ),
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("MEMORY", heading)));
         for line in &self.memory_lines {
-            for wrapped in wrap_text(line, area.width.saturating_sub(3) as usize) {
-                lines.push(Line::from(format!(" {wrapped}")));
+            for wrapped in wrap_text(line, w) {
+                lines.push(Line::from(Span::styled(wrapped, Style::default().fg(MUTED))));
             }
         }
         if self.memory_lines.is_empty() {
-            lines.push(Line::from(" (loading)"));
+            lines.push(Line::from(Span::styled(
+                "(loading)",
+                Style::default().fg(MUTED_DIM),
+            )));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Recent sessions", heading)));
+        lines.push(Line::from(Span::styled("RECENT SESSIONS", heading)));
         for line in &self.sidebar_sessions {
-            lines.push(Line::from(format!(" {line}")));
+            lines.push(Line::from(Span::styled(line.clone(), Style::default().fg(MUTED))));
         }
         if self.sidebar_sessions.is_empty() {
-            lines.push(Line::from(" (none yet)"));
+            lines.push(Line::from(Span::styled(
+                "(none yet)",
+                Style::default().fg(MUTED_DIM),
+            )));
         }
-        let visible = area.height.saturating_sub(2) as usize;
-        if lines.len() > visible {
-            lines.truncate(visible);
-        }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+        lines.truncate(inner.height as usize);
+        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
 
-    fn render_input(&self, frame: &mut Frame<'_>, area: Rect) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(if self.running {
-                Color::DarkGray
-            } else {
-                Color::Cyan
-            }))
-            .title(Span::styled(
-                if self.running {
-                    " Working — Esc cancel · PgUp/PgDn scroll "
-                } else {
-                    " Message · Enter send · /help · PgUp/PgDn scroll "
-                },
-                Style::default().fg(Color::DarkGray),
-            ));
-        let mut chars: Vec<char> = self.input.clone();
-        let cursor = self.cursor.min(chars.len());
-        chars.insert(cursor, '▌');
-        let text: String = chars.into_iter().collect();
-        let paragraph = Paragraph::new(Text::from(text))
-            .block(block)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, area);
+    fn render_composer(&self, frame: &mut Frame<'_>, area: Rect) {
+        // Raised prompt box with a blue left accent bar, matching OpenCode's composer.
+        let width = area.width.min(120).saturating_sub(4).max(20);
+        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        let rect = Rect {
+            x,
+            y: area.y,
+            width,
+            height: area.height,
+        };
+        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), rect);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::LEFT)
+                .border_style(Style::default().fg(ACCENT))
+                .style(Style::default().bg(RAISED)),
+            rect,
+        );
+        let text_x = rect.x + 2;
+        let text_w = rect.width.saturating_sub(4);
+
+        // Input row (up to two wrapped lines). Cursor is a bright block, placeholder when empty.
+        let cursor = self.cursor.min(self.input.len());
+        let before: String = self.input[..cursor].iter().collect();
+        let after: String = self.input[cursor..].iter().collect();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if !before.is_empty() {
+            spans.push(Span::styled(before, Style::default().fg(TEXT)));
+        }
+        spans.push(Span::styled(
+            "▌",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        if !after.is_empty() {
+            spans.push(Span::styled(after, Style::default().fg(TEXT)));
+        } else if self.input.is_empty() {
+            spans.push(Span::styled(" Ask anything…", Style::default().fg(MUTED_DIM)));
+        }
+        let input_rect = Rect {
+            x: text_x,
+            y: rect.y + 1,
+            width: text_w,
+            height: rect.height.saturating_sub(3).max(1),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).wrap(Wrap { trim: false }),
+            input_rect,
+        );
+
+        // Meta line inside the composer: Agent  Model  OpenCode (like OpenCode's Build / model / provider row).
+        let agent = title_case(&self.agent_label());
+        let mut meta = vec![
+            Span::styled(agent, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(
+                friendly_model_name(&self.model_label()),
+                Style::default().fg(TEXT),
+            ),
+            Span::raw("  "),
+            Span::styled("OpenCode", Style::default().fg(MUTED_DIM)),
+        ];
+        if self.verbose {
+            meta.push(Span::styled("  verbose", Style::default().fg(MUTED_DIM)));
+        }
+        let meta_rect = Rect {
+            x: text_x,
+            y: rect.y + rect.height.saturating_sub(2),
+            width: text_w,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(meta)), meta_rect);
     }
 
-    fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
-        let (text, is_error) = if let Some((message, is_error)) = &self.status {
-            (format!(" {message}"), *is_error)
-        } else if self.running {
+    fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
+        let dir = self.workspace_label();
+        let (left_text, left_style) = if self.running {
             let tool = self
                 .live
                 .as_ref()
@@ -1097,43 +1254,43 @@ impl App {
                 .unwrap_or_default();
             (
                 format!(
-                    " {} Working in {}{} · {:.1}s · Esc cancel",
+                    "{} Working in {}{} · {:.1}s · Esc cancel",
                     SPINNER[self.spinner % SPINNER.len()],
-                    self.workspace_label(),
+                    dir,
                     tool,
                     self.live
                         .as_ref()
                         .map(|l| l.started.elapsed().as_secs_f32())
                         .unwrap_or(0.0)
                 ),
-                false,
+                Style::default().fg(WARN),
+            )
+        } else if let Some((message, is_error)) = &self.status {
+            (
+                format!("● Ready · {dir} · {message}"),
+                Style::default().fg(if *is_error { REMOVED } else { MUTED }),
             )
         } else {
             (
-                format!(
-                    " Ready · {} · {} · agent {}{} · verbose {} · /help · Ctrl+C quit",
-                    self.workspace_label(),
-                    self.model_label(),
-                    self.agent_label(),
-                    if self.options.auto_approve == Some(true) {
-                        " · --auto"
-                    } else {
-                        ""
-                    },
-                    if self.verbose { "on" } else { "off" }
-                ),
-                false,
+                format!("● Ready · {dir} · {}", self.model_label()),
+                Style::default().fg(MUTED),
             )
         };
-        let style = if is_error {
-            Style::default().fg(Color::Red)
-        } else if self.running {
-            Style::default().fg(Color::Yellow)
+        let hints = if self.running {
+            " PgUp/↑↓ scroll · /help · Ctrl+C cancel "
         } else {
-            Style::default().fg(Color::DarkGray)
+            " PgUp/↑↓ scroll · /help · Ctrl+B sidebar · Ctrl+C quit "
         };
-        let text = truncate(&text, area.width as usize);
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
+        let left_room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(hints) + 1);
+        let left = truncate(&left_text, left_room.max(10));
+        let used = UnicodeWidthStr::width(left.as_str()) + UnicodeWidthStr::width(hints);
+        let pad = (area.width as usize).saturating_sub(used);
+        let line = Line::from(vec![
+            Span::styled(left, left_style),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(hints, Style::default().fg(MUTED_DIM)),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
     }
 
     fn render_approval(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1149,37 +1306,68 @@ impl App {
             height,
         };
         frame.render_widget(Clear, popup);
+        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), popup);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(WARN))
+            .style(Style::default().bg(RAISED))
             .title(Span::styled(
                 " Permission required ",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ));
         let mut lines = vec![
             Line::from(vec![
-                Span::styled("Tool: ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Tool: ", Style::default().fg(MUTED)),
                 Span::styled(
                     request.tool.clone(),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(truncate(&request.target, width.saturating_sub(12) as usize)),
+                Span::styled("Target: ", Style::default().fg(MUTED)),
+                Span::styled(
+                    truncate(&request.target, width.saturating_sub(12) as usize),
+                    Style::default().fg(TEXT),
+                ),
             ]),
             Line::from(""),
             Line::from(Span::styled(
                 " y / Enter allow   ·   n / Esc deny   ·   Ctrl+C deny & cancel ",
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(ACCENT),
             )),
         ];
-        // Keep modal lines inside its height.
         let inner = height.saturating_sub(2) as usize;
         lines.truncate(inner);
         frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
     }
+}
+
+fn title_case(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Turn `opencode-go/deepseek-v4.1-flash` into `Deepseek V4.1 Flash` for the composer meta line.
+fn friendly_model_name(reference: &str) -> String {
+    let id = reference.rsplit('/').next().unwrap_or(reference);
+    let mut out = String::new();
+    let mut capitalize = true;
+    for ch in id.chars() {
+        if ch == '-' || ch == '_' {
+            out.push(' ');
+            capitalize = true;
+        } else if capitalize {
+            out.extend(ch.to_uppercase());
+            capitalize = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn build_items(session: &Session, messages: &[Message]) -> Vec<Item> {
@@ -1231,20 +1419,22 @@ fn build_items(session: &Session, messages: &[Message]) -> Vec<Item> {
 fn push_item_lines(lines: &mut Vec<Line<'static>>, item: &Item, width: usize, verbose: bool) {
     match item {
         Item::User(text) => {
-            let wrapped = wrap_text(text, width.saturating_sub(6).max(8));
-            for (index, line) in wrapped.iter().enumerate() {
-                if index == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "You › ",
-                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(line.clone()),
-                    ]));
-                } else {
-                    lines.push(Line::from(format!("      {line}")));
-                }
+            // OpenCode-style raised prompt box with a blue accent bar on the left.
+            let panel = Style::default().bg(RAISED);
+            let blank = || Line::from(Span::styled(" ".repeat(width), panel));
+            let wrapped = wrap_text(text, width.saturating_sub(4).max(8));
+            lines.push(blank());
+            for line in &wrapped {
+                let pad = width.saturating_sub(3 + UnicodeWidthStr::width(line.as_str()));
+                lines.push(Line::from(vec![
+                    Span::styled(" ▌ ", Style::default().fg(ACCENT).bg(RAISED)),
+                    Span::styled(
+                        format!("{line}{}", " ".repeat(pad)),
+                        Style::default().fg(TEXT).bg(RAISED),
+                    ),
+                ]));
             }
+            lines.push(blank());
             lines.push(Line::from(""));
         }
         Item::Assistant {
@@ -1259,9 +1449,9 @@ fn push_item_lines(lines: &mut Vec<Line<'static>>, item: &Item, width: usize, ve
                 || text.starts_with("Memory error")
                 || text.starts_with("Unknown command")
             {
-                Color::Red
+                REMOVED
             } else {
-                Color::DarkGray
+                MUTED
             };
             for (index, line) in wrap_text(text, width.saturating_sub(2).max(8)).iter().enumerate() {
                 let prefix = if index == 0 { "• " } else { "  " };
@@ -1296,31 +1486,26 @@ fn push_assistant_lines(
             .iter()
             .enumerate()
         {
-            let mut spans = assistant_prefix(&mut first);
+            let mut spans = Vec::new();
             if index == 0 {
                 spans.push(Span::styled(
-                    "thinking: ",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::ITALIC),
+                    "thinking · ",
+                    Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
                 ));
             } else {
-                spans.push(Span::raw("          "));
+                spans.push(Span::raw("           "));
             }
             spans.push(Span::styled(
                 line.clone(),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
+                Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
             ));
             lines.push(Line::from(spans));
         }
     }
     if !text.is_empty() {
-        for line in wrap_text(text, width.saturating_sub(6).max(8)) {
-            let mut spans = assistant_prefix(&mut first);
-            spans.push(Span::raw(line));
-            lines.push(Line::from(spans));
+        // Plain assistant prose on the canvas, light text on the near-black background.
+        for line in wrap_text(text, width.max(8)) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(TEXT))));
         }
     }
     for tool in tools {
@@ -1328,31 +1513,18 @@ fn push_assistant_lines(
     }
     if text.is_empty() && reasoning.is_empty() && tools.is_empty() {
         let frame = spinner.unwrap_or(0);
-        lines.push(Line::from(vec![
-            Span::styled(
-                "ocr › ",
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{} thinking...", SPINNER[frame % SPINNER.len()]),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
+        lines.push(Line::from(Span::styled(
+            format!("{} thinking…", SPINNER[frame % SPINNER.len()]),
+            Style::default().fg(MUTED_DIM),
+        )));
     }
     lines.push(Line::from(""));
 }
 
-/// Prefix for the first visible line of one assistant message (`ocr › `), then indentation.
+/// Assistant messages are plain text on the canvas like OpenCode (no per-line speaker prefix).
 fn assistant_prefix(first: &mut bool) -> Vec<Span<'static>> {
-    if *first {
-        *first = false;
-        vec![Span::styled(
-            "ocr › ",
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-        )]
-    } else {
-        vec![Span::raw("      ")]
-    }
+    *first = false;
+    Vec::new()
 }
 
 fn arg_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1388,10 +1560,10 @@ fn push_tool_header(
     let label = format!("{icon} {name}");
     spans.push(Span::styled(
         label.clone(),
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
     ));
     if !target.is_empty() {
-        let used = 6 + UnicodeWidthStr::width(label.as_str()) + 1;
+        let used = UnicodeWidthStr::width(label.as_str()) + 1;
         let available = width.saturating_sub(used + 1).max(8);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(truncate(target, available), target_style));
@@ -1417,15 +1589,15 @@ fn push_prefixed_wrapped(
 }
 
 fn style_dim() -> Style {
-    Style::default().fg(Color::DarkGray)
+    Style::default().fg(MUTED_DIM)
 }
 
 fn style_ok() -> Style {
-    Style::default().fg(Color::Green)
+    Style::default().fg(ADDED)
 }
 
 fn style_err() -> Style {
-    Style::default().fg(Color::Red)
+    Style::default().fg(REMOVED)
 }
 
 /// Split diff input into logical lines without turning one trailing newline into a blank line.
@@ -1489,6 +1661,239 @@ fn diff_lines(old: &str, new: &str) -> Vec<(char, String)> {
     out
 }
 
+/// Syntactic language hint from a file path, used only for comment/string highlighting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    HashComment,
+    SlashComment,
+    Plain,
+}
+
+fn lang_for_path(path: &str) -> Lang {
+    let lower = path.to_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "py" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "rb" | "tf" | "nix" => Lang::HashComment,
+        "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "js" | "jsx" | "ts" | "tsx" | "java" | "kt" | "go"
+        | "swift" | "cs" | "php" | "json" | "jsonc" | "css" | "scss" | "gradle" | "groovy" => {
+            Lang::SlashComment
+        }
+        _ => Lang::Plain,
+    }
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "use"
+            | "mod"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "for"
+            | "while"
+            | "loop"
+            | "if"
+            | "else"
+            | "match"
+            | "return"
+            | "async"
+            | "await"
+            | "move"
+            | "const"
+            | "static"
+            | "type"
+            | "where"
+            | "in"
+            | "as"
+            | "ref"
+            | "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "true"
+            | "false"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "def"
+            | "class"
+            | "import"
+            | "from"
+            | "function"
+            | "var"
+            | "new"
+            | "export"
+            | "default"
+            | "extends"
+            | "implements"
+            | "interface"
+            | "package"
+            | "public"
+            | "private"
+            | "protected"
+            | "void"
+            | "int"
+            | "long"
+            | "double"
+            | "float"
+            | "boolean"
+            | "char"
+            | "String"
+            | "do"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "throws"
+            | "null"
+            | "nil"
+            | "and"
+            | "or"
+            | "not"
+            | "elif"
+            | "pass"
+            | "with"
+            | "yield"
+            | "lambda"
+            | "then"
+            | "fi"
+            | "done"
+            | "esac"
+            | "echo"
+            | "local"
+            | "select"
+            | "delete"
+            | "insert"
+            | "update"
+            | "create"
+    )
+}
+
+/// Tokenize one line of code into OpenCode-theme colored spans.
+///
+/// Lightweight (no parser dependency): line comments, strings, numbers and keywords get the
+/// accent/teal/orange colors from the OpenCode dark palette; all other text uses `base`.
+fn highlight_code(code: &str, lang: Lang, base: Color) -> Vec<Span<'static>> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut plain = String::new();
+    let flush_plain = |spans: &mut Vec<Span<'static>>, plain: &mut String| {
+        if !plain.is_empty() {
+            spans.push(Span::styled(std::mem::take(plain), Style::default().fg(base)));
+        }
+    };
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // Comments: `//...` for slash languages, `#...` for hash languages (not inside strings).
+        let is_comment = (lang == Lang::SlashComment && c == '/' && chars.get(i + 1) == Some(&'/'))
+            || (lang == Lang::HashComment && c == '#' && (i == 0 || chars[i - 1].is_whitespace()));
+        if is_comment {
+            flush_plain(&mut spans, &mut plain);
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(
+                rest,
+                Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
+            ));
+            return spans;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            flush_plain(&mut spans, &mut plain);
+            let quote = c;
+            let mut literal = String::new();
+            literal.push(c);
+            i += 1;
+            while i < chars.len() {
+                let ch = chars[i];
+                literal.push(ch);
+                i += 1;
+                if ch == '\\' && quote != '\'' && i < chars.len() {
+                    literal.push(chars[i]);
+                    i += 1;
+                } else if ch == quote {
+                    break;
+                }
+            }
+            spans.push(Span::styled(literal, Style::default().fg(ADDED)));
+            continue;
+        }
+        if c.is_ascii_digit() && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_')) {
+            flush_plain(&mut spans, &mut plain);
+            let mut number = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '.' | '_' | 'x'))
+            {
+                number.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::styled(number, Style::default().fg(WARN)));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            flush_plain(&mut spans, &mut plain);
+            let mut word = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                word.push(chars[i]);
+                i += 1;
+            }
+            if is_keyword(&word) {
+                spans.push(Span::styled(
+                    word,
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                plain.push_str(&word);
+            }
+            continue;
+        }
+        plain.push(c);
+        i += 1;
+    }
+    flush_plain(&mut spans, &mut plain);
+    spans
+}
+
+/// Render a code line with a colored gutter prefix, wrapping and syntax highlighting.
+#[allow(clippy::too_many_arguments)]
+fn push_code_line(
+    lines: &mut Vec<Line<'static>>,
+    first_prefix: &str,
+    prefix_style: Style,
+    continuation: &str,
+    code: &str,
+    width: usize,
+    lang: Lang,
+    base: Color,
+    highlight: bool,
+) {
+    let prefix_width = UnicodeWidthStr::width(first_prefix);
+    let available = width.saturating_sub(prefix_width).max(8);
+    let wrapped = wrap_text(code, available);
+    for (index, segment) in wrapped.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if index == 0 {
+            spans.push(Span::styled(first_prefix.to_string(), prefix_style));
+        } else {
+            spans.push(Span::raw(continuation.to_string()));
+        }
+        if highlight {
+            spans.extend(highlight_code(segment, lang, base));
+        } else {
+            spans.push(Span::styled(segment.clone(), Style::default().fg(base)));
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
 fn push_tool_block(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
@@ -1501,6 +1906,7 @@ fn push_tool_block(
         "edit" => push_edit_tool(lines, tool, first, width, verbose, spinner),
         "write" => push_write_tool(lines, tool, first, width, verbose, spinner),
         "bash" => push_bash_tool(lines, tool, first, width, verbose, spinner),
+        "read" => push_read_tool(lines, tool, first, width, verbose, spinner),
         _ => push_generic_tool(lines, tool, first, width, verbose, spinner),
     }
 }
@@ -1516,18 +1922,23 @@ fn push_generic_tool(
 ) {
     let icon = tool_icon(&tool.name);
     let target = tool_target_summary(tool);
-    push_tool_header(lines, first, icon, &tool.name, &target, style_dim(), width);
-    // Show extra arguments as a dim detail line when the header only carried the main target.
+    push_tool_header(
+        lines,
+        first,
+        icon,
+        &tool.name,
+        &target,
+        Style::default().fg(TEXT),
+        width,
+    );
     if let Some(detail) = tool_detail_summary(tool) {
         push_prefixed_wrapped(
             lines,
-            "        ",
-            "        ",
+            "  ",
+            "  ",
             &detail,
             width,
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
         );
     }
     push_tool_output(lines, tool, width, verbose, spinner);
@@ -1597,20 +2008,11 @@ fn tool_target_summary(tool: &ToolView) -> String {
                     detail.push_str(&format!(" · {}", truncate(content, 60)));
                 }
             }
-            if let Some(content) =
-                arg_str(args, "content").filter(|_| matches!(action, "remember" | "update"))
-            {
-                if arg_str(args, "title").is_some() {
-                    detail.push_str(&format!(" · {}", truncate(content, 50)));
-                }
-            }
             if let Some(tag) = arg_str(args, "tag") {
                 detail.push_str(&format!(" · #{tag}"));
             }
-            if let Some(pinned) = args.get("pinned").and_then(Value::as_bool) {
-                if pinned {
-                    detail.push_str(" · pinned");
-                }
+            if args.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
+                detail.push_str(" · pinned");
             }
             format!("{action}{detail}")
         }
@@ -1671,15 +2073,10 @@ fn tool_detail_summary(tool: &ToolView) -> Option<String> {
                 Some(parts.join(" · "))
             }
         }
-        "webfetch" => None,
-        "read" | "glob" | "grep" | "list" | "todowrite" | "memory" | "lifecycle" => None,
-        _ if !args.is_null() => Some(
-            if args.is_object() && args.as_object().map(|o| o.is_empty()).unwrap_or(false) {
-                String::new()
-            } else {
-                compact_value(args, 200)
-            },
-        ),
+        "read" | "glob" | "grep" | "list" | "todowrite" | "memory" | "lifecycle" | "webfetch" => None,
+        _ if !args.is_null() && !(args.is_object() && args.as_object().is_some_and(|o| o.is_empty())) => {
+            Some(compact_value(args, 200))
+        }
         _ => None,
     }
 }
@@ -1693,16 +2090,12 @@ fn push_tool_output(
 ) {
     let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
         lines.push(Line::from(Span::styled(
-            format!("        {} running...", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(Color::Yellow),
+            format!("  {} running…", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(WARN),
         )));
         return;
     };
-    let color = if tool.is_error {
-        Color::Red
-    } else {
-        Color::DarkGray
-    };
+    let color = if tool.is_error { REMOVED } else { MUTED };
     let marker = if tool.is_error { "✗ " } else { "↳ " };
     push_compact_output(lines, output, width, verbose, color, marker);
 }
@@ -1723,25 +2116,25 @@ fn push_compact_output(
         truncate(&output.replace('\n', " ⏎ "), 360)
     };
     let max_lines = if verbose { usize::MAX } else { 3 };
-    let available = width.saturating_sub(10).max(8);
+    let available = width.saturating_sub(6).max(8);
     let wrapped = wrap_text(&rendered, available);
     for (index, line) in wrapped.iter().take(max_lines).enumerate() {
         let lead = if index == 0 {
-            format!("      {marker}")
+            format!("  {marker}")
         } else {
-            "        ".to_string()
+            "    ".to_string()
         };
         lines.push(Line::from(Span::styled(format!("{lead}{line}"), style)));
     }
     if wrapped.len() > max_lines {
         lines.push(Line::from(Span::styled(
-            format!("        … +{} more wrapped line(s)", wrapped.len() - max_lines),
+            format!("    … +{} more wrapped line(s)", wrapped.len() - max_lines),
             style,
         )));
     }
     if wrapped.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("      {marker}(empty output)"),
+            format!("  {marker}(empty output)"),
             style,
         )));
     }
@@ -1776,58 +2169,66 @@ fn push_edit_tool(
         "✎",
         "edit",
         &header_target,
-        Style::default().fg(Color::White),
+        Style::default().fg(TEXT),
         width,
     );
-    if !old.is_empty() || !new.is_empty() {
-        // Colored unified-style diff: red removed, green added, dim context.
-        // Verbose shows every diff line; compact caps at 14 lines.
-        let max_lines = if verbose { usize::MAX } else { 14 };
-        let mut shown = 0usize;
-        let mut skipped = 0usize;
-        let mut any_change = false;
-        for (tag, text) in &diff {
-            if *tag == '-' || *tag == '+' {
-                any_change = true;
-            }
-            if shown >= max_lines {
-                skipped += 1;
-                continue;
-            }
-            shown += 1;
-            let (marker, style) = match tag {
-                '-' => ("- ", style_err()),
-                '+' => ("+ ", style_ok()),
-                _ => ("  ", style_dim().add_modifier(Modifier::ITALIC)),
-            };
-            push_prefixed_wrapped(lines, &format!("      {marker}"), "        ", text, width, style);
+    let lang = lang_for_path(path);
+    let max_lines = if verbose { usize::MAX } else { 14 };
+    let mut shown = 0usize;
+    let mut skipped = 0usize;
+    let mut any_change = false;
+    for (tag, text) in &diff {
+        if *tag == '-' || *tag == '+' {
+            any_change = true;
         }
-        if skipped > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("        … +{skipped} more diff line(s)"),
-                style_dim(),
-            )));
+        if shown >= max_lines {
+            skipped += 1;
+            continue;
         }
-        if !any_change {
-            lines.push(Line::from(Span::styled("        (no text change)", style_dim())));
+        shown += 1;
+        match tag {
+            '-' => push_code_line(
+                lines,
+                "  - ",
+                style_err(),
+                "    ",
+                text,
+                width,
+                lang,
+                REMOVED,
+                true,
+            ),
+            '+' => push_code_line(lines, "  + ", style_ok(), "    ", text, width, lang, ADDED, true),
+            _ => push_prefixed_wrapped(
+                lines,
+                "    ",
+                "    ",
+                text,
+                width,
+                style_dim().add_modifier(Modifier::ITALIC),
+            ),
         }
     }
-    // Footer: "Edited <path>: ..." or the permission/validation error.
+    if skipped > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("    … +{skipped} more diff line(s)"),
+            style_dim(),
+        )));
+    }
+    if !any_change {
+        lines.push(Line::from(Span::styled("    (no text change)", style_dim())));
+    }
     if tool.done {
         if let Some(output) = tool.output.as_deref() {
-            let color = if tool.is_error {
-                Color::Red
-            } else {
-                Color::DarkGray
-            };
+            let color = if tool.is_error { REMOVED } else { MUTED };
             if !output.trim().is_empty() {
                 push_compact_output(lines, output, width, verbose, color, "↳ ");
             }
         }
     } else {
         lines.push(Line::from(Span::styled(
-            format!("        {} applying edit...", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(Color::Yellow),
+            format!("    {} applying edit…", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(WARN),
         )));
     }
 }
@@ -1855,21 +2256,22 @@ fn push_write_tool(
         "✎",
         "write",
         &header_target,
-        Style::default().fg(Color::White),
+        Style::default().fg(TEXT),
         width,
     );
+    let lang = lang_for_path(path);
     if content_lines.is_empty() {
-        lines.push(Line::from(Span::styled("        (empty file)", style_dim())));
+        lines.push(Line::from(Span::styled("    (empty file)", style_dim())));
     } else {
-        // New-file preview in green with "+" markers, like an OpenCode write diff.
+        // New-file preview in green with syntax highlighting, like an OpenCode write diff.
         let max_lines = if verbose { 80 } else { 6 };
         for line in content_lines.iter().take(max_lines) {
-            push_prefixed_wrapped(lines, "      + ", "        ", line, width, style_ok());
+            push_code_line(lines, "  + ", style_ok(), "    ", line, width, lang, ADDED, true);
         }
         if content_lines.len() > max_lines {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "        … +{} more line(s) (full content saved in the session)",
+                    "    … +{} more line(s) (full content saved in the session)",
                     content_lines.len() - max_lines
                 ),
                 style_dim(),
@@ -1878,11 +2280,7 @@ fn push_write_tool(
     }
     if tool.done {
         if let Some(output) = tool.output.as_deref() {
-            let color = if tool.is_error {
-                Color::Red
-            } else {
-                Color::DarkGray
-            };
+            let color = if tool.is_error { REMOVED } else { MUTED };
             push_compact_output(
                 lines,
                 output,
@@ -1894,8 +2292,8 @@ fn push_write_tool(
         }
     } else {
         lines.push(Line::from(Span::styled(
-            format!("        {} writing file...", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(Color::Yellow),
+            format!("    {} writing file…", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(WARN),
         )));
     }
 }
@@ -1912,24 +2310,27 @@ fn push_bash_tool(
     let timeout = tool.input.get("timeout").and_then(Value::as_u64);
     let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
     push_tool_header(lines, first, "▶", "bash", &target, style_dim(), width);
-    // Show the full command on its own shell-prompt line.
-    push_prefixed_wrapped(
+    // Show the full command on its own shell-prompt line with shell syntax colors.
+    push_code_line(
         lines,
-        "      $ ",
-        "        ",
+        "  $ ",
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+        "    ",
         command,
         width,
-        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        Lang::HashComment,
+        TEXT,
+        true,
     );
     let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
         lines.push(Line::from(Span::styled(
-            format!("        {} running...", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(Color::Yellow),
+            format!("    {} running…", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(WARN),
         )));
         return;
     };
     if tool.is_error {
-        push_compact_output(lines, output, width, verbose, Color::Red, "✗ ");
+        push_compact_output(lines, output, width, verbose, REMOVED, "✗ ");
         return;
     }
     // BashTool prefixes "exit_code: N\n"; show a colored status badge and the rest as output.
@@ -1949,10 +2350,86 @@ fn push_bash_tool(
         } else {
             (format!("✗ exit {code}"), style_err().add_modifier(Modifier::BOLD))
         };
-        lines.push(Line::from(Span::styled(format!("      {badge}"), style)));
+        lines.push(Line::from(Span::styled(format!("    {badge}"), style)));
     }
     if !body.trim().is_empty() {
-        push_compact_output(lines, body, width, verbose, Color::DarkGray, "  ");
+        push_compact_output(lines, body, width, verbose, MUTED, "  ");
+    }
+}
+
+/// Read output: dim line numbers + syntax-highlighted code lines in verbose mode.
+fn push_read_tool(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let target = tool_target_summary(tool);
+    push_tool_header(
+        lines,
+        first,
+        "▸",
+        "read",
+        &target,
+        Style::default().fg(TEXT),
+        width,
+    );
+    let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
+        lines.push(Line::from(Span::styled(
+            format!("    {} reading…", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(WARN),
+        )));
+        return;
+    };
+    if !verbose || tool.is_error {
+        push_compact_output(
+            lines,
+            output,
+            width,
+            verbose,
+            if tool.is_error { REMOVED } else { MUTED },
+            if tool.is_error { "✗ " } else { "↳ " },
+        );
+        return;
+    }
+    let lang = lang_for_path(arg_str(&tool.input, "path").unwrap_or(""));
+    for line in output.lines().take(400) {
+        // Read output lines look like "   12| fn main() {"; keep the number dim and highlight code.
+        let (number, code) = match line.split_once("| ") {
+            Some((number, code)) if number.trim().chars().all(|c| c.is_ascii_digit()) => (Some(number), code),
+            _ => (None, line),
+        };
+        let prefix = match number {
+            Some(number) => format!("  {number}│ "),
+            None => "    ".to_string(),
+        };
+        if number.is_some() || prefix.len() == 6 {
+            let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+            let available = width.saturating_sub(prefix_width).max(8);
+            for (index, segment) in wrap_text(code, available).iter().enumerate() {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                spans.push(Span::raw(if index == 0 {
+                    prefix.clone()
+                } else {
+                    " ".repeat(prefix_width)
+                }));
+                spans.extend(highlight_code(segment, lang, TEXT));
+                lines.push(Line::from(spans));
+            }
+        } else {
+            push_prefixed_wrapped(lines, "    ", "    ", line, width, Style::default().fg(MUTED));
+        }
+    }
+    if output.lines().count() > 400 {
+        lines.push(Line::from(Span::styled(
+            "    … (more read lines; see session export)",
+            style_dim(),
+        )));
+    }
+    if output.trim().is_empty() {
+        lines.push(Line::from(Span::styled("    (empty output)", style_dim())));
     }
 }
 
@@ -2115,20 +2592,36 @@ mod tests {
         let expected_ws = app.runtime.workspace().display().to_string();
 
         let text = render_text(&mut app, 110, 30);
-        assert!(text.contains("ocr · OpenCode in Rust"), "{text}");
+        // OpenCode-inspired chrome: "OC" badge + session title top bar, clean canvas, raised composer.
+        assert!(text.contains("OC"), "{text}");
+        assert!(text.contains("New session"), "{text}");
         assert!(text.contains("Welcome, Cody Reichenbach"), "{text}");
-        assert!(text.contains("Conversation"), "{text}");
+        assert!(text.contains("Ask anything…"), "{text}");
+        assert!(text.contains("Autopilot"), "{text}");
         assert!(
-            text.contains("Memory") && text.contains("Recent sessions"),
-            "sidebar missing: {text}"
+            !text.contains("MEMORY"),
+            "sidebar should be hidden by default: {text}"
         );
-        assert!(text.contains("Message · Enter send"), "{text}");
         assert!(text.contains("Ready"), "{text}");
         // The bottom status bar shows the current workspace directory right next to "Ready".
         assert!(
             text.contains(&format!("Ready · {expected_ws}")),
             "directory missing from status bar: {text}"
         );
+        // Ctrl+B toggles the optional session/memory sidebar.
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.show_sidebar);
+        let text = render_text(&mut app, 120, 32);
+        assert!(
+            text.contains("MEMORY") && text.contains("RECENT SESSIONS"),
+            "sidebar missing after Ctrl+B: {text}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        app.refresh_sidebar();
 
         // Simulate an in-flight turn and stream events into the live overlay.
         app.running = true;
@@ -2141,9 +2634,8 @@ mod tests {
             input: json!({"path": "README.md"}),
         });
         let text = render_text(&mut app, 120, 32);
-        assert!(text.contains("ocr ›"), "{text}");
         assert!(text.contains("Hello Cody Reichenbach"), "{text}");
-        assert!(text.contains("thinking: checking files"), "{text}");
+        assert!(text.contains("thinking · checking files"), "{text}");
         assert!(text.contains("read"), "{text}");
         assert!(text.contains("running"), "{text}");
         // While a turn is running the bottom bar keeps the workspace visible as "Working in <dir>".
@@ -2608,12 +3100,12 @@ mod tests {
         assert!(text.contains("Edited src/lib.rs"), "{text}");
         assert_eq!(
             line_fg(&lines, "- let x = 1;"),
-            Some(Color::Red),
+            Some(REMOVED),
             "removed diff line should be red"
         );
         assert_eq!(
             line_fg(&lines, "+ let x = 3;"),
-            Some(Color::Green),
+            Some(ADDED),
             "added diff line should be green"
         );
 
@@ -2640,7 +3132,7 @@ mod tests {
         );
         assert_eq!(
             line_fg(&lines, "+ line two"),
-            Some(Color::Green),
+            Some(ADDED),
             "write preview should be green"
         );
 
@@ -2660,7 +3152,7 @@ mod tests {
         assert!(text.contains("$ cargo test --workspace"), "{text}");
         assert!(text.contains("✓ exit 0"), "{text}");
         assert!(text.contains("all passed"), "{text}");
-        assert_eq!(line_fg(&lines, "✓ exit 0"), Some(Color::Green));
+        assert_eq!(line_fg(&lines, "✓ exit 0"), Some(ADDED));
 
         let failing = ToolView {
             call_id: "c4".into(),
@@ -2674,7 +3166,7 @@ mod tests {
         push_assistant_lines(&mut lines, "", "", &[failing], 100, None, true);
         let text = flatten(&lines);
         assert!(text.contains("✗ exit 7") && text.contains("boom"), "{text}");
-        assert_eq!(line_fg(&lines, "✗ exit 7"), Some(Color::Red));
+        assert_eq!(line_fg(&lines, "✗ exit 7"), Some(REMOVED));
 
         // Compact mode truncates long edit diffs and says how many lines were hidden.
         let big_old: Vec<String> = (0..30).map(|i| format!("old line {i}")).collect();
@@ -2828,5 +3320,70 @@ mod tests {
         assert_eq!(app.cursor, app.input.len());
         app.handle_key(key(KeyCode::Home)).await.unwrap();
         assert_eq!(app.cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn reopened_session_renders_whole_chat_history_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let runtime = Arc::new(make_runtime(&temp, &workspace));
+        let mut session = runtime.create_session("autopilot", None).unwrap();
+        let store = runtime.session_store();
+        store
+            .append_message(&mut session, Message::user("Explain the parser and fix it"))
+            .unwrap();
+        let mut assistant =
+            Message::assistant(Some("deepseek-v4.1-flash".into()), Some("opencode-go".into()));
+        assistant
+            .parts
+            .push(Part::reasoning("I should inspect parser.rs first".to_string()));
+        assistant
+            .parts
+            .push(Part::text("I found the off-by-one bug and fixed it."));
+        assistant.parts.push(Part::Tool {
+            call_id: "c1".into(),
+            name: "read".into(),
+            input: json!({"path": "src/parser.rs"}),
+            output: Some("   1| fn parse(input: &str) -> usize {".into()),
+            error: None,
+            status: "completed".into(),
+        });
+        assistant.parts.push(Part::Tool {
+            call_id: "c2".into(),
+            name: "edit".into(),
+            input: json!({"path": "src/parser.rs", "oldString": "let end = len - 1;", "newString": "let end = len;"}),
+            output: Some("Edited src/parser.rs: replaced 1 occurrence".into()),
+            error: None,
+            status: "completed".into(),
+        });
+        store.append_message(&mut session, assistant).unwrap();
+        let reopened = runtime.load_session(&session.meta.id).unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let options = TuiOptions {
+            agent: "autopilot".into(),
+            model: None,
+            auto_approve: None,
+        };
+        let mut app = App::new(runtime, reopened, options, tx, "Cody Reichenbach");
+        app.refresh_memory().await;
+        let text = render_text(&mut app, 120, 40);
+        // Header shows the persisted session title; the transcript is fully populated before any input.
+        assert!(text.contains("Explain the parser and fix it"), "{text}");
+        assert!(text.contains("OC"), "{text}");
+        assert!(text.contains("I should inspect parser.rs first"), "{text}");
+        assert!(
+            text.contains("I found the off-by-one bug and fixed it."),
+            "{text}"
+        );
+        assert!(text.contains("src/parser.rs"), "{text}");
+        assert!(text.contains("fn parse(input: &str) -> usize {"), "{text}");
+        assert!(text.contains("- let end = len - 1;"), "{text}");
+        assert!(text.contains("+ let end = len;"), "{text}");
+        assert!(text.contains("Edited src/parser.rs"), "{text}");
+        // The current agent/model carried over into the composer meta line.
+        assert!(text.contains("Autopilot"), "{text}");
+        assert!(text.contains("Deepseek V4.1 Flash"), "{text}");
     }
 }

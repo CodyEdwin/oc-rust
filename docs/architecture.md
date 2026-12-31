@@ -130,8 +130,22 @@ to the model and the TUI `/memory` sidebar digest shows live lifecycle state.
 
 ## TUI
 
-`ocr-tui` uses ratatui 0.29 with crossterm. The UI loop selects over terminal key
-events, a 200 ms spinner tick and one UI channel. Each submitted turn spawns:
+`ocr-tui` uses ratatui 0.29 with crossterm and follows OpenCode's dark palette
+(near-black canvas `#0f0f0f`, raised `#1e1e1e` surfaces, blue accent `#60a5fa`,
+teal additions `#4fd6be`, red removals `#c53b53`). Layout: one-line `OC` badge and
+session title bar, centered conversation column (max ~116 cols, hidden optional
+sidebar via Ctrl+B), raised composer with blue left accent bar and agent/model meta
+row, and one-line status/footer bar with the workspace path next to `Ready`.
+Animations: 200 ms spinner tick drives the working spinner, thinking ellipses and
+a blue title shimmer; a slim scrollbar thumb tracks the viewport. Edit diffs use an
+LCS line diff rendered with a lightweight per-line syntax highlighter (comments,
+strings, numbers, keywords), and read results highlight source after dim line
+numbers. Opening `ocr` / `ocr tui` in a directory loads the latest session for that
+working directory automatically (CLI `execute_tui`), so the full prior chat is
+rendered immediately; `--new` creates a fresh session and `--session ID` picks one.
+
+The UI loop selects over terminal key events, mouse-wheel events, a 200 ms spinner
+tick and one UI channel. Each submitted turn spawns:
 
 - the agent task (runs `AgentRuntime::run_turn`),
 - a forwarding task that maps `AgentEvent`s onto the UI channel,
