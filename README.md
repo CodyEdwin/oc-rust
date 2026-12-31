@@ -482,6 +482,7 @@ Linux binary artifact.
 - [docs/architecture.md](docs/architecture.md) — components, turn lifecycle, protocols, auth, memory/CPU budget choices.
 - [docs/parity.md](docs/parity.md) — feature matrix, intentional differences, roadmap.
 - [docs/benchmark.md](docs/benchmark.md) — memory/CPU measurements and reproduction steps.
+- [HANDOFF.md](HANDOFF.md) — self-development handoff for the new `ocr` agent (read first): current state, guardrails, backlog, release steps.
 - [CHANGELOG.md](CHANGELOG.md) — release notes.
 - [AGENTS.md](AGENTS.md) — rules for every AI contributor (Rust-only tooling, memory use, language policy).
 

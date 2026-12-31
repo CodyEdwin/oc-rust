@@ -1,5 +1,10 @@
 # AGENTS.md — rules for every AI working on oc-rust
 
+**Start here:** read [HANDOFF.md](HANDOFF.md) first — it is the handoff from the initial
+build session to the new self-hosted `ocr` agent, with current state, guardrails, backlog
+and release steps. Then call the `memory` tool (`action=recall`) for the pinned project
+handoff memories.
+
 Author and maintainer: **Cody Reichenbach**. Address him as **Cody Reichenbach** in
 replies, documentation and private reasoning — never as "user" or a generic
 placeholder.
