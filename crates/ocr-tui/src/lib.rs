@@ -300,6 +300,17 @@ impl App {
             .unwrap_or_else(|| self.runtime.config().selected_model())
     }
 
+    /// Current workspace directory shown in the bottom status bar (`~` abbreviates HOME).
+    fn workspace_label(&self) -> String {
+        let path = self.runtime.workspace().display().to_string();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() && path.starts_with(&home) {
+                return format!("~{}", &path[home.len()..]);
+            }
+        }
+        path
+    }
+
     fn add_system(&mut self, text: impl Into<String>) {
         let text = truncate(&text.into(), 4_000);
         self.notices.push(text.clone());
@@ -1034,8 +1045,9 @@ impl App {
                 .unwrap_or_default();
             (
                 format!(
-                    " {} Working{} · {:.1}s · Esc cancel",
+                    " {} Working in {}{} · {:.1}s · Esc cancel",
                     SPINNER[self.spinner % SPINNER.len()],
+                    self.workspace_label(),
                     tool,
                     self.live
                         .as_ref()
@@ -1047,7 +1059,8 @@ impl App {
         } else {
             (
                 format!(
-                    " Ready · {} · agent {}{} · verbose {} · /help · Ctrl+C quit",
+                    " Ready · {} · {} · agent {}{} · verbose {} · /help · Ctrl+C quit",
+                    self.workspace_label(),
                     self.model_label(),
                     self.agent_label(),
                     if self.options.auto_approve == Some(true) {
@@ -1511,6 +1524,7 @@ mod tests {
         let (mut app, _rx) = new_app(&temp, &workspace);
         app.refresh_memory().await;
         app.refresh_sidebar();
+        let expected_ws = app.runtime.workspace().display().to_string();
 
         let text = render_text(&mut app, 110, 30);
         assert!(text.contains("ocr · OpenCode in Rust"), "{text}");
@@ -1522,6 +1536,11 @@ mod tests {
         );
         assert!(text.contains("Message · Enter send"), "{text}");
         assert!(text.contains("Ready"), "{text}");
+        // The bottom status bar shows the current workspace directory right next to "Ready".
+        assert!(
+            text.contains(&format!("Ready · {expected_ws}")),
+            "directory missing from status bar: {text}"
+        );
 
         // Simulate an in-flight turn and stream events into the live overlay.
         app.running = true;
@@ -1539,6 +1558,11 @@ mod tests {
         assert!(text.contains("thinking: checking files"), "{text}");
         assert!(text.contains("read"), "{text}");
         assert!(text.contains("running"), "{text}");
+        // While a turn is running the bottom bar keeps the workspace visible as "Working in <dir>".
+        assert!(
+            text.contains(&format!("Working in {expected_ws}")),
+            "directory missing while working: {text}"
+        );
 
         app.on_agent_event(AgentEvent::ToolEnd {
             call_id: "call_1".into(),

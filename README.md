@@ -151,6 +151,10 @@ ocr models --json --refresh
 | `Ctrl+D` | Quit when input is empty |
 | `y` / `Enter` / `n` / `Esc` | Allow / deny the permission modal |
 
+The bottom status bar always shows the current workspace directory: next to `Ready`
+when idle (`Ready · /path/to/project · model · agent · verbose`) and as
+`Working in /path/to/project` while a turn runs. `$HOME` is abbreviated to `~`.
+
 Slash commands: `/help`, `/new`, `/agent [name]`, `/model [provider/model]`,
 `/sessions`, `/title [text]`, `/usage`, `/verbose [on|off]`,
 `/memory [status|recap|remember <text>|search <text>|sync]`, `/compact`, `/quit`.
