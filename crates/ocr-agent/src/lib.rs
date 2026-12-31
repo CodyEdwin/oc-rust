@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, Mutex};
 
 /// Default maximum model/tool steps in one user turn. Large enough for real multi-file
 /// tasks; reaching the limit triggers a tool-free wrap-up summary instead of failing.
-pub const DEFAULT_MAX_STEPS: usize = 100;
+pub const DEFAULT_MAX_STEPS: usize = 10_000;
 /// Maximum memory digest characters injected into each system prompt.
 pub const MEMORY_DIGEST_CHARS: usize = 4_500;
 
@@ -132,7 +132,7 @@ pub struct TurnOutcome {
 }
 
 /// Options for one [`AgentRuntime::run_turn`] call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     /// Agent name; empty selects the configured default (autopilot).
     pub agent: String,
@@ -141,27 +141,13 @@ pub struct RunOptions {
     /// Override permission auto-approval; `None` uses the agent's setting.
     pub auto_approve: Option<bool>,
     /// Maximum model/tool steps.
-    pub max_steps: usize,
+    pub max_steps: Option<usize>,
     /// Optional output token cap.
     pub max_tokens: Option<u32>,
     /// Optional sampling temperature.
     pub temperature: Option<f32>,
     /// Optional reasoning effort.
     pub reasoning_effort: Option<String>,
-}
-
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            agent: String::new(),
-            model: None,
-            auto_approve: None,
-            max_steps: DEFAULT_MAX_STEPS,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: None,
-        }
-    }
 }
 
 /// Fully wired runtime shared by `ocr run`, `ocr tui` and tests.
@@ -348,7 +334,12 @@ impl AgentRuntime {
         let instructions = discover_instructions(&self.workspace, &self.paths, &self.config);
         let auto_approve = options.auto_approve.unwrap_or(agent.auto_approve);
         let tool_specs = self.tools.specs(|name| agent.allows_tool(name));
-        let max_steps = options.max_steps.max(1);
+        // Like OpenCode, `steps` is unlimited by default and only set by agent config or --max-steps.
+        let max_steps = options
+            .max_steps
+            .or(agent.steps)
+            .unwrap_or(DEFAULT_MAX_STEPS)
+            .max(1);
         let mut turn_usage = TokenTotals::default();
         let mut total_tool_calls = 0usize;
 

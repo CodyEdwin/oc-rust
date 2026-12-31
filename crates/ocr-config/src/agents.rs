@@ -46,6 +46,10 @@ pub struct AgentDef {
     pub model: Option<String>,
     /// Optional sampling temperature.
     pub temperature: Option<f32>,
+    /// Maximum agentic iterations before a forced text-only wrap-up (OpenCode `steps`).
+    /// `None` means unlimited, matching OpenCode's default.
+    #[serde(default)]
+    pub steps: Option<usize>,
     /// System prompt fragment; `{user_name}` is replaced at runtime.
     pub prompt: String,
     /// Allowed tool names. `None` means every tool the runtime offers.
@@ -97,6 +101,7 @@ fn builtin(
         mode: mode.to_string(),
         model: None,
         temperature: None,
+        steps: None,
         prompt: prompt.to_string(),
         tools: tools_list,
         auto_approve,
@@ -262,6 +267,7 @@ pub fn parse_agent_file(path: &Path) -> Result<AgentDef, String> {
         mode: "all".to_string(),
         model: None,
         temperature: None,
+        steps: None,
         prompt: body.trim().to_string(),
         tools: None,
         auto_approve: false,
@@ -273,6 +279,9 @@ pub fn parse_agent_file(path: &Path) -> Result<AgentDef, String> {
             "mode" => agent.mode = value,
             "model" => agent.model = Some(value),
             "temperature" => agent.temperature = value.parse().ok(),
+            "steps" | "maxSteps" | "max_steps" => {
+                agent.steps = value.parse::<usize>().ok().filter(|n| *n > 0)
+            }
             "tools" => {
                 let set: BTreeSet<String> = value
                     .trim_matches(|c| c == '[' || c == ']')

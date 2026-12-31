@@ -579,7 +579,7 @@ async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tool
             &mut session,
             "keep going until step limit",
             RunOptions {
-                max_steps: 2,
+                max_steps: Some(2),
                 ..Default::default()
             },
             Arc::new(AutoApprover),

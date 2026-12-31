@@ -69,9 +69,9 @@ pub struct RunArgs {
     /// Auto-approve ask permissions (explicit deny rules still block).
     #[arg(long)]
     pub auto: bool,
-    /// Maximum model/tool steps.
-    #[arg(long, default_value_t = ocr_agent::DEFAULT_MAX_STEPS)]
-    pub max_steps: usize,
+    /// Maximum model/tool steps (default: unlimited like OpenCode; agent `steps` or a 10000 safety cap applies).
+    #[arg(long)]
+    pub max_steps: Option<usize>,
     /// Hide reasoning/thinking deltas (shown by default, like OpenCode's verbose view).
     #[arg(long)]
     pub no_thinking: bool,

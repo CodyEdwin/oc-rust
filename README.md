@@ -221,7 +221,7 @@ previews) without changing what is sent to the model.
 
 ### Headless `run` flags
 
-`--agent`, `--model`, `--session ID`, `--continue`, `--auto`, `--max-steps N`,
+`--agent`, `--model`, `--session ID`, `--continue`, `--auto`, `--max-steps N` (unlimited by default like OpenCode; optional per-agent `steps:` in markdown frontmatter),
 `--max-tokens N`, `--temperature T`, `--reasoning-effort low|medium|high|max`,
 `--no-thinking`, `--quiet`. Thinking is printed to stderr as `[thinking] ...`,
 tool calls as `[tool] name {...full JSON...}`, and full tool results as
@@ -261,6 +261,7 @@ description: Focused migration helper
 mode: primary
 tools: [read, edit, bash, memory, lifecycle]
 auto_approve: false
+steps: 200        # optional cap like OpenCode agent `steps`; omit for unlimited
 ---
 You are a migration specialist working for {user_name}.
 ```

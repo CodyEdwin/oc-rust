@@ -79,7 +79,7 @@ pub async fn execute(args: RunArgs, setup: Setup) -> Result<()> {
         agent: agent_name,
         model: args.model.clone(),
         auto_approve: args.auto.then_some(true),
-        max_steps: args.max_steps.max(1),
+        max_steps: args.max_steps.map(|steps| steps.max(1)),
         max_tokens: args.max_tokens,
         temperature: args.temperature,
         reasoning_effort: args.reasoning_effort.clone(),
