@@ -63,6 +63,12 @@ calling memory recall/remember; pinned memories below are also auto-injected on 
 5. **Do not weaken tests, skip clippy, or fake evidence.** Tests must stay offline (local
    mock HTTP servers only). Live Go checks are manual smoke tests.
 6. Keep `Cargo.lock` committed, CI green, and push to `main` regularly.
+7. **The TUI must never close on its own.** `run_tui` keeps running through event-stream
+   end, draw errors and `SIGHUP`/`SIGTERM`/`SIGINT`/`SIGQUIT`/`SIGPIPE`; only a deliberate
+   double `Ctrl+C` (or `Ctrl+D`/`/exit`) on an empty, idle prompt exits. Never reintroduce
+   `None => break` or `?` on `terminal.draw()`. Panics log to `<data>/logs/tui-crash.log`.
+8. **Check `~/ocr_issues.md`** at the start of a session: other AI sessions drop problems
+   they hit with `ocr` there (most recent first). Fix or track them.
 
 ## Verification (run fresh before claiming done)
 
@@ -162,15 +168,17 @@ Source reference for porting: upstream OpenCode checkout at `/tmp/opencode-upstr
 `packages/tui/src/theme/assets/v2/opencode.json`, `packages/tui/src/routes/session/`,
 `packages/tui/src/component/` (title-shimmer, spinner, tab-pulse, prompt), `ui/layout.ts`.
 
-**P1 — Finish OpenCode UI/UX parity (Cody's top ask):**
-1. Command palette (`Ctrl+P` / `/commands`), agent picker (`Tab`), session switcher,
-   model picker dialog, theme picker — port visual/interaction design from
-   `packages/tui/src/component/dialog-*` and `routes/session/index.tsx`.
-2. Proper modal/dialog stack + focus handling + key hints row matching OpenCode footer.
-3. Upstream keybindings (`keybinds` config), history (Up on empty collapsed prompt),
-   prompt draft persistence per session, autocomplete for `/` commands, `@` files/agents.
-4. Tree-sitter–quality syntax highlighting (or richer lexer with language detection),
-   diff line numbers and intra-line word highlights; tool-card hover/selected states.
+**P1 — Finish OpenCode UI/UX parity (Cody's top ask):** — *mostly shipped in
+`582f8f7`; see the note below each item.*
+1. **Done:** command palette (`Ctrl+P` / `/commands`), agent/model/session/theme
+   picker dialogs (`crates/ocr-tui/src/dialog.rs`), fuzzy filtering and grouped rows;
+   design ported from `packages/tui/src/component/dialog-*`.
+2. **Done:** dialog stack with focus + footer key-hint row and current-value marks.
+3. **Done:** `keybinds` config + upstream defaults (`crates/ocr-tui/src/keybinds.rs`,
+   leader `ctrl+x`, `Ctrl+P`, `Shift+Tab`), Up/Down prompt history, `/` autocomplete.
+   Still open: per-session prompt draft persistence and `@` file/agent mentions.
+4. **Partly done:** language-aware lexer + diff markers, tool card states. Still open:
+   tree-sitter grammars, diff line numbers and intra-line word highlights.
 5. Richer sidebar (clickable sessions, todos, active tool/subagent tree) and usage meter
    from Go `/v1/usage`.
 

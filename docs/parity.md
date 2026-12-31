@@ -14,13 +14,13 @@ today and what does not.
 | Go usage limits | `/v1/usage` | **Yes** | `ocr auth usage` and `provider.go_usage`; no separate TUI meter yet. |
 | Direct providers | Many via models.dev/plugins | **Partial** | Built-in defaults for openai, anthropic, google, openrouter plus custom providers/models in config. No models.dev sync. |
 | Streaming agent loop | Multi-step tools, reasoning, usage | **Yes** | Normalized events across all four protocols. |
-| Built-in tools | read, write, edit, bash, glob, grep, list, todowrite, webfetch, task, patch, skill, lsp, websearch, question, ... | **Core 11** | `memory`, `lifecycle`, read, write, edit, bash, glob, grep, list, todowrite, webfetch. No task/subagents, apply_patch, LSP, websearch, skill or question tools yet. |
+| Built-in tools | read, write, edit, bash, glob, grep, list, todowrite, webfetch, task, patch, skill, lsp, websearch, question, ... | **Core 11** | `memory`, `lifecycle`, read, write, edit, bash, glob, grep, list, todowrite, webfetch. `bash` runs `<shell> -c` and honours OpenCode's top-level `shell` config key (or `OCR_SHELL`, e.g. `rsh`), defaulting to `sh -c`. No task/subagents, apply_patch, LSP, websearch, skill or question tools yet. |
 | Permissions | allow/ask/deny with patterns | **Yes** | Plus autopilot auto-approve (explicit deny still wins) and TUI modal. |
 | Sessions | SQLite database, parts, share | **Core** | Own compact JSON + JSONL store: list/show/rename/delete/export/resume. No sharing or branch/fork. |
 | Memory | plugin (`opencode-memory`) | **Built in** | Per-project SQLite, 10 actions, lifecycle sync, digest injected into every prompt, mandatory for every agent. |
 | Lifecycle / autopilot | plugin | **Built in** | `.ocr/lifecycle` state machine + `lifecycle` tool + 10 built-in agents. |
 | Agents | build/plan/general/... | **10 built-in** | autopilot (default), plan, build, verify, debug, review, release, operate, general, explore; custom markdown agents supported. |
-| TUI | OpenTUI, rich panes, dialogs | **OpenCode-styled TUI** | OpenCode dark theme/layout: OC badge bar + title shimmer, clean canvas, blue-accent raised user prompt cards, raised composer with agent/model meta, Ctrl+B sidebar, spinner/thinking animations, slim scrollbar, syntax-highlighted edit/write/read code, LCS diffs, formatted tool cards, mouse-wheel/↑↓/PgUp/PgDn/Ctrl+Home/End scrolling with `↑ N lines below`, path next to `Ready`, verbose default + `/verbose`. Opening `ocr` in a directory auto-loads its latest session. Not yet ported: OpenTUI dialogs, tree-sitter grammars, motion system, inline LaTeX/Mermaid. |
+| TUI | OpenTUI, rich panes, dialogs | **OpenCode-styled TUI** | OpenCode dark theme/layout: OC badge bar + title shimmer, clean canvas, blue-accent raised user prompt cards, raised composer with agent/model meta, Ctrl+B sidebar, spinner/thinking animations, slim scrollbar, syntax-highlighted edit/write/read code, LCS diffs, formatted tool cards, mouse-wheel/↑↓/PgUp/PgDn/Ctrl+Home/End scrolling with `↑ N lines below`, path next to `Ready`, verbose default + `/verbose`, dialog stack with a fuzzy command palette (`Ctrl+P` / `/commands`), agent/model/session/theme pickers (`Ctrl+X` leader chords, `Shift+Tab` agent cycle), Up/Down prompt history, `/` completion, queued **and** steered prompts while a turn runs (`Enter` steers into the running turn without cancelling), 11 bundled OpenCode themes with live preview, configurable `keybinds` config, a hardened event loop that ignores `SIGHUP`/`SIGTERM`/`SIGINT`/`SIGQUIT`/`SIGPIPE` and only exits after a deliberate double `Ctrl+C` (panic/crash log at `<data>/logs/tui-crash.log`). Opening `ocr` in a directory auto-loads its latest session. Not yet ported: tree-sitter grammars, motion system, inline LaTeX/Mermaid, provider/favorite model dialog sections. |
 | Headless CLI | `run`, `auth`, `models`, `session`, etc. | **Yes** | `run`, `tui`, `auth login/list/logout/status/usage`, `models`, `sessions ...`, `stats`, `agents`. |
 | Server / web / desktop | HTTP API, web, desktop | **No** | Out of scope for v0.1; single-process CLI/TUI only. |
 | Plugins / MCP / LSP | TS plugins, MCP, LSP | **No** | Roadmap. Config `plugins`/`mcp` keys are ignored safely. |
@@ -44,7 +44,8 @@ today and what does not.
 ## Roadmap
 
 - v0.2: subagent `task` tool with scoped sessions, `apply_patch`, `/compact`
-  summaries, OpenCode `share` export, richer TUI scrollback/themes.
+  summaries, OpenCode `share` export, richer TUI scrollback, more themes and
+  provider/favorite sections in the model dialog.
 - v0.2: MCP stdio server client and tool bridge.
 - v0.3: LSP diagnostics, websearch provider, skills discovery, plugin ABI.
 - v0.3: optional local HTTP API (`ocr serve`) compatible with core OpenCode
