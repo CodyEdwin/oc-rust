@@ -42,11 +42,13 @@ for exact numbers, methodology and how to reproduce them with
   in every system prompt. The prompt requires recalling before acting and
   remembering durable facts, decisions and handoffs.
 - **Verbose like OpenCode, on by default.** See every reasoning/thinking token the
-  model streams, every tool call with its full input, and the complete tool output
-  in both the TUI and headless runs. Use `/verbose off` in the TUI or
-  `--no-thinking` / `--quiet` on `ocr run` when you want compact output. (Providers
-  only expose thinking for models that stream reasoning; hidden chain-of-thought is
-  never invented.)
+  model streams, formatted tool cards with full tool output, and colored edit/write
+  diffs in the TUI; headless runs print full `[thinking]`, tool JSON and complete
+  results too. Scroll naturally with the mouse wheel, `↑`/`↓`, `PgUp`/`PgDn` or
+  `Ctrl+Home`/`Ctrl+End` (the title shows how many lines below the live end you are).
+  Use `/verbose off` in the TUI or `--no-thinking` / `--quiet` on `ocr run` when you
+  want compact output. (Providers only expose thinking for models that stream
+  reasoning; hidden chain-of-thought is never invented.)
 - **Calls you by name.** `user_name` (default `Cody Reichenbach`, env
   `OCR_USER_NAME`) is injected into every agent prompt and must be used in replies
   and internal reasoning.
@@ -145,7 +147,10 @@ ocr models --json --refresh
 | --- | --- |
 | `Enter` | Send the prompt (or run a slash command) |
 | `Esc` | Cancel a running turn; clear input when idle |
-| `PgUp` / `PgDn` | Scroll conversation scrollback |
+| `PgUp` / `PgDn` | Scroll the conversation by one viewport |
+| `↑` / `↓` | Scroll the conversation by 3 lines (`Shift` = 10) |
+| Mouse wheel | Scroll the conversation (3 lines per notch) |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the top / return to live follow at the bottom |
 | `Ctrl+U` | Clear input |
 | `Ctrl+C` | Cancel a running turn, or quit when idle |
 | `Ctrl+D` | Quit when input is empty |
@@ -160,10 +165,17 @@ Slash commands: `/help`, `/new`, `/agent [name]`, `/model [provider/model]`,
 `/memory [status|recap|remember <text>|search <text>|sync]`, `/compact`, `/quit`.
 
 The TUI conversation is verbose by default just like an OpenCode session: thinking
-blocks stream live in full, tool calls show their complete JSON input, and tool
-results show every output line (bounded only by the tool's own 30k-character cap).
-`/verbose off` switches to a compact view (600-char thinking preview, 3-line tool
-output previews) without changing what is sent to the model.
+blocks stream live in full, tool calls render as formatted cards instead of raw
+JSON, and tool results show every output line (bounded only by the tool's own
+30k-character cap). Cards adapt to the tool: `✎ edit` shows a colored unified-style
+diff (`-` red removed, `+` green added, dim context), `✎ write` previews new
+content with green `+` lines, `▶ bash` shows `$ command`, a `✓ exit 0` / `✗ exit N`
+badge and the complete output, while read/grep/glob/list/memory/lifecycle calls
+get concise headers and formatted bodies. When you scroll up, the conversation
+title shows `↑ N lines below` until you return to the bottom; `Ctrl+End` (or
+scrolling down) re-enters live follow mode. `/verbose off` switches to a compact
+view (600-char thinking preview, 3-line tool output previews, 6/14-line edit/write
+previews) without changing what is sent to the model.
 
 ### Headless `run` flags
 

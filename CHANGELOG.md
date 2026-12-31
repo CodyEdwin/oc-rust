@@ -32,9 +32,13 @@ First public release. Author: **Cody Reichenbach**.
   webfetch, memory and lifecycle; allow/ask/deny rules with patterns.
 - **Sessions**: compact JSON metadata + JSONL transcripts, local titles, token
   accounting, resume, list/show/rename/delete/export, per-session `stats`.
-- **Interfaces**: `ocr run` headless streaming, `ocr tui` interactive ratatui UI
-  (streaming, reasoning, tool activity, sidebar, scrollback, permission modal,
-  slash commands), `auth`, `models`, `sessions`, `stats`, `agents`.
+- **Interfaces**: `ocr run` headless streaming and `ocr tui` interactive ratatui UI
+  with verbose-by-default full thinking + full tool output, formatted tool cards
+  (colored LCS diffs for edit, green `+` previews for write, `$`/exit badges for
+  bash), workspace path next to `Ready` and while working, mouse-wheel / ↑↓ / PgUp
+  PgDn / Ctrl+Home+End scrolling with a `↑ N lines below` indicator, permission
+  modal, slash commands, and clean SIGPIPE handling for piped output. Also `auth`,
+  `models`, `sessions`, `stats`, `agents`.
 - **Rust-only tooling**: `cargo xtask build|check|bench-memory`; no Python or
   shell helper scripts. `AGENTS.md` records the rule for every AI contributor:
   Rust for build/debug tooling, C where comfortable, Gradle/Groovy for Java.

@@ -141,6 +141,16 @@ The modal blocks further input until `y/Enter` or `n/Esc`; `Ctrl+C` denies and
 cancels. `Esc` cancels a running turn, aborts the worker, reloads persisted steps
 from disk and reports cancellation. Only one turn runs at a time per process.
 
+The chat log scrolls with `PgUp`/`PgDn`, `↑`/`↓` (Shift = 10 lines), the mouse
+wheel (mouse capture is enabled in raw mode), and `Ctrl+Home`/`Ctrl+End` for
+top/follow-bottom. The conversation block title shows `↑ N lines below` while
+detached from the live end. Tool calls render as compact cards rather than raw
+JSON: `edit` computes an LCS line diff with red removed and green added lines,
+`write` shows a green `+` preview, `bash` shows the prompt, colored exit badge
+and output, and other tools format their headers and outputs by tool type.
+Verbose mode (default) shows full thinking, tool inputs and outputs; `/verbose
+off` keeps short previews for a smaller visual footprint.
+
 ## Extension points
 
 - Custom agents: markdown files in `.opencode/agent/`, `.opencode/agents/`,

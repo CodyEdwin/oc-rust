@@ -20,7 +20,7 @@ today and what does not.
 | Memory | plugin (`opencode-memory`) | **Built in** | Per-project SQLite, 10 actions, lifecycle sync, digest injected into every prompt, mandatory for every agent. |
 | Lifecycle / autopilot | plugin | **Built in** | `.ocr/lifecycle` state machine + `lifecycle` tool + 10 built-in agents. |
 | Agents | build/plan/general/... | **10 built-in** | autopilot (default), plan, build, verify, debug, review, release, operate, general, explore; custom markdown agents supported. |
-| TUI | OpenTUI, rich panes, dialogs | **Lean TUI** | Verbose by default (full streaming thinking, tool inputs/outputs like OpenCode), sidebar, input editing, scrollback, permission modal, slash commands, `/verbose` toggle. |
+| TUI | OpenTUI, rich panes, dialogs | **Lean TUI** | Verbose by default (full streaming thinking + tool output like OpenCode), formatted tool cards with colored edit/write diffs, `$`/exit badges for bash, mouse-wheel + ↑↓ + PgUp/PgDn + Ctrl+Home/End scrolling with `↑ N lines below` indicator, workspace directory next to `Ready`, sidebar, input editing, permission modal, slash commands, `/verbose` toggle. |
 | Headless CLI | `run`, `auth`, `models`, `session`, etc. | **Yes** | `run`, `tui`, `auth login/list/logout/status/usage`, `models`, `sessions ...`, `stats`, `agents`. |
 | Server / web / desktop | HTTP API, web, desktop | **No** | Out of scope for v0.1; single-process CLI/TUI only. |
 | Plugins / MCP / LSP | TS plugins, MCP, LSP | **No** | Roadmap. Config `plugins`/`mcp` keys are ignored safely. |

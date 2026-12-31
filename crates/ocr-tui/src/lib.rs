@@ -5,7 +5,10 @@
 //! Features: streaming text/reasoning, tool activity, scrollback, input
 //! editing, slash commands, session switching and a permission modal.
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use futures_util::StreamExt;
@@ -65,7 +68,8 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
     app.refresh_sidebar();
 
     enable_raw_mode()?;
-    execute!(std::io::stdout(), EnterAlternateScreen)?;
+    // Mouse capture enables wheel scrolling in the conversation; keyboard scrolling works too.
+    execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
     install_panic_hook();
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -91,6 +95,11 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                         app.handle_key(key).await?;
                     }
+                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
+                        MouseEventKind::ScrollUp => app.scroll_up(3),
+                        MouseEventKind::ScrollDown => app.scroll_down(3),
+                        _ => {}
+                    },
                     Some(Ok(Event::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(error)) => {
@@ -118,7 +127,7 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }
 
@@ -126,7 +135,7 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
         original(info);
     }));
 }
@@ -168,6 +177,7 @@ impl Approver for TuiApprover {
     }
 }
 
+#[derive(Clone)]
 struct ToolView {
     call_id: String,
     name: String,
@@ -422,6 +432,38 @@ impl App {
         }
     }
 
+    /// Scroll the conversation up by `lines`, leaving follow mode if needed.
+    fn scroll_up(&mut self, lines: usize) {
+        let base = if self.follow {
+            self.last_max_scroll
+        } else {
+            self.scroll
+        };
+        self.scroll = base.saturating_sub(lines);
+        self.follow = self.scroll >= self.last_max_scroll;
+    }
+
+    /// Scroll the conversation down by `lines`, re-entering follow mode at the bottom.
+    fn scroll_down(&mut self, lines: usize) {
+        let base = if self.follow {
+            self.last_max_scroll
+        } else {
+            self.scroll
+        };
+        self.scroll = (base.saturating_add(lines)).min(self.last_max_scroll);
+        self.follow = self.scroll >= self.last_max_scroll;
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.scroll = 0;
+        self.follow = self.last_max_scroll == 0;
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.scroll = self.last_max_scroll;
+        self.follow = true;
+    }
+
     async fn handle_key(&mut self, key: KeyEvent) -> Result<(), TuiError> {
         // Permission modal captures keys first.
         if self.pending_approval.is_some() {
@@ -472,24 +514,26 @@ impl App {
                     self.cursor = 0;
                 }
             }
-            KeyCode::PageUp => {
-                let base = if self.follow {
-                    self.last_max_scroll
+            KeyCode::PageUp => self.scroll_up(self.last_chat_height.max(4)),
+            KeyCode::PageDown => self.scroll_down(self.last_chat_height.max(4)),
+            KeyCode::Up => {
+                let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    10
                 } else {
-                    self.scroll
+                    3
                 };
-                self.scroll = base.saturating_sub(self.last_chat_height.max(4));
-                self.follow = self.scroll >= self.last_max_scroll;
+                self.scroll_up(step);
             }
-            KeyCode::PageDown => {
-                let base = if self.follow {
-                    self.last_max_scroll
+            KeyCode::Down => {
+                let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    10
                 } else {
-                    self.scroll
+                    3
                 };
-                self.scroll = (base + self.last_chat_height.max(4)).min(self.last_max_scroll);
-                self.follow = self.scroll >= self.last_max_scroll;
+                self.scroll_down(step);
             }
+            KeyCode::Home if ctrl => self.scroll_to_top(),
+            KeyCode::End if ctrl => self.scroll_to_bottom(),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
@@ -955,12 +999,20 @@ impl App {
         if scroll >= max_scroll {
             self.follow = true;
         }
+        // Show how far the view is scrolled back from the live bottom of the conversation.
+        let below = max_scroll.saturating_sub(scroll);
+        let base_title = truncate(&self.session.meta.title, 36);
+        let title = if below > 0 {
+            format!(" Conversation · {base_title} · ↑ {below} lines below · PgUp/↑/wheel ")
+        } else {
+            format!(" Conversation · {base_title} ")
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
             .title(Span::styled(
-                format!(" Conversation · {} ", self.session.meta.title),
+                title,
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             ));
         let paragraph = Paragraph::new(Text::from(lines))
@@ -1233,17 +1285,6 @@ fn push_assistant_lines(
     verbose: bool,
 ) {
     let mut first = true;
-    let prefix = |first: &mut bool| -> Vec<Span<'static>> {
-        if *first {
-            *first = false;
-            vec![Span::styled(
-                "ocr › ",
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-            )]
-        } else {
-            vec![Span::raw("      ")]
-        }
-    };
     if !reasoning.trim().is_empty() {
         // Verbose (default) shows every reasoning token; compact mode keeps a 600-char preview.
         let rendered = if verbose {
@@ -1255,7 +1296,7 @@ fn push_assistant_lines(
             .iter()
             .enumerate()
         {
-            let mut spans = prefix(&mut first);
+            let mut spans = assistant_prefix(&mut first);
             if index == 0 {
                 spans.push(Span::styled(
                     "thinking: ",
@@ -1277,83 +1318,13 @@ fn push_assistant_lines(
     }
     if !text.is_empty() {
         for line in wrap_text(text, width.saturating_sub(6).max(8)) {
-            let mut spans = prefix(&mut first);
+            let mut spans = assistant_prefix(&mut first);
             spans.push(Span::raw(line));
             lines.push(Line::from(spans));
         }
     }
     for tool in tools {
-        // Verbose shows the full input JSON; compact shows a short single-line preview.
-        let input_text = if verbose {
-            compact_value(&tool.input, usize::MAX)
-        } else {
-            truncate(&compact_value(&tool.input, 160), width.saturating_sub(24).max(12))
-        };
-        for (index, line) in wrap_text(&input_text, width.saturating_sub(12).max(8))
-            .iter()
-            .enumerate()
-        {
-            let mut spans = prefix(&mut first);
-            if index == 0 {
-                spans.push(Span::styled(
-                    format!("⚙ {} ", tool.name),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                spans.push(Span::raw("  "));
-            }
-            spans.push(Span::styled(line.clone(), Style::default().fg(Color::DarkGray)));
-            lines.push(Line::from(spans));
-        }
-        match &tool.output {
-            Some(output) if tool.done => {
-                let color = if tool.is_error {
-                    Color::Red
-                } else {
-                    Color::DarkGray
-                };
-                let marker = if tool.is_error { "✗" } else { "↳" };
-                // Verbose prints every output line (up to the tool's own output cap);
-                // compact prints at most three wrapped lines of a 360-char preview.
-                let rendered = if verbose {
-                    output.trim_end().to_string()
-                } else {
-                    truncate(&output.replace('\n', " ⏎ "), 360)
-                };
-                let wrapped = wrap_text(&rendered, width.saturating_sub(12).max(8));
-                for (index, line) in wrapped.iter().enumerate() {
-                    if !verbose && index >= 3 {
-                        lines.push(Line::from(Span::styled(
-                            "             …",
-                            Style::default().fg(color),
-                        )));
-                        break;
-                    }
-                    let lead = if index == 0 {
-                        format!("  {marker} ")
-                    } else {
-                        "    ".to_string()
-                    };
-                    lines.push(Line::from(Span::styled(
-                        format!("{lead}{line}"),
-                        Style::default().fg(color),
-                    )));
-                }
-                if wrapped.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {marker} (empty output)"),
-                        Style::default().fg(color),
-                    )));
-                }
-            }
-            _ => {
-                let frame = spinner.unwrap_or(0);
-                lines.push(Line::from(Span::styled(
-                    format!("  {} running...", SPINNER[frame % SPINNER.len()]),
-                    Style::default().fg(Color::Yellow),
-                )));
-            }
-        }
+        push_tool_block(lines, tool, &mut first, width, verbose, spinner.unwrap_or(0));
     }
     if text.is_empty() && reasoning.is_empty() && tools.is_empty() {
         let frame = spinner.unwrap_or(0);
@@ -1369,6 +1340,608 @@ fn push_assistant_lines(
         ]));
     }
     lines.push(Line::from(""));
+}
+
+/// Prefix for the first visible line of one assistant message (`ocr › `), then indentation.
+fn assistant_prefix(first: &mut bool) -> Vec<Span<'static>> {
+    if *first {
+        *first = false;
+        vec![Span::styled(
+            "ocr › ",
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        vec![Span::raw("      ")]
+    }
+}
+
+fn arg_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "edit" | "write" => "✎",
+        "bash" => "▶",
+        "glob" | "grep" => "⌕",
+        "list" => "☰",
+        "todowrite" => "☑",
+        "webfetch" => "↯",
+        "memory" => "◆",
+        "lifecycle" => "⟳",
+        "read" => "▸",
+        _ => "⚙",
+    }
+}
+
+/// Tool header: `ocr › ✎ edit src/lib.rs  (-1 +1)`.
+fn push_tool_header(
+    lines: &mut Vec<Line<'static>>,
+    first: &mut bool,
+    icon: &str,
+    name: &str,
+    target: &str,
+    target_style: Style,
+    width: usize,
+) {
+    let mut spans = assistant_prefix(first);
+    let label = format!("{icon} {name}");
+    spans.push(Span::styled(
+        label.clone(),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    if !target.is_empty() {
+        let used = 6 + UnicodeWidthStr::width(label.as_str()) + 1;
+        let available = width.saturating_sub(used + 1).max(8);
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(truncate(target, available), target_style));
+    }
+    lines.push(Line::from(spans));
+}
+
+/// Append `text` wrapped under fixed first/continuation prefixes with one style.
+fn push_prefixed_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    continuation: &str,
+    text: &str,
+    width: usize,
+    style: Style,
+) {
+    let available = width.saturating_sub(prefix.width()).max(8);
+    let wrapped = wrap_text(text, available);
+    for (index, line) in wrapped.iter().enumerate() {
+        let lead = if index == 0 { prefix } else { continuation };
+        lines.push(Line::from(Span::styled(format!("{lead}{line}"), style)));
+    }
+}
+
+fn style_dim() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+fn style_ok() -> Style {
+    Style::default().fg(Color::Green)
+}
+
+fn style_err() -> Style {
+    Style::default().fg(Color::Red)
+}
+
+/// Compute a compact line diff using LCS (bounded for huge inputs).
+fn diff_lines(old: &str, new: &str) -> Vec<(char, String)> {
+    let a: Vec<&str> = old.split('\n').collect();
+    let b: Vec<&str> = new.split('\n').collect();
+    // Very large replacements fall back to "all removed, all added" to bound CPU/memory.
+    if a.len().saturating_mul(b.len()) > 250_000 {
+        let mut out: Vec<(char, String)> = a.iter().map(|line| ('-', (*line).to_string())).collect();
+        out.extend(b.iter().map(|line| ('+', (*line).to_string())));
+        return out;
+    }
+    let mut table = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            table[i][j] = if a[i] == b[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        out.push(('-', a[i].to_string()));
+        i += 1;
+    }
+    while j < b.len() {
+        out.push(('+', b[j].to_string()));
+        j += 1;
+    }
+    out
+}
+
+fn push_tool_block(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    match tool.name.as_str() {
+        "edit" => push_edit_tool(lines, tool, first, width, verbose, spinner),
+        "write" => push_write_tool(lines, tool, first, width, verbose, spinner),
+        "bash" => push_bash_tool(lines, tool, first, width, verbose, spinner),
+        _ => push_generic_tool(lines, tool, first, width, verbose, spinner),
+    }
+}
+
+/// Tool call with no special body: smart header summary + formatted output.
+fn push_generic_tool(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let icon = tool_icon(&tool.name);
+    let target = tool_target_summary(tool);
+    push_tool_header(lines, first, icon, &tool.name, &target, style_dim(), width);
+    // Show extra arguments as a dim detail line when the header only carried the main target.
+    if let Some(detail) = tool_detail_summary(tool) {
+        push_prefixed_wrapped(
+            lines,
+            "        ",
+            "        ",
+            &detail,
+            width,
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        );
+    }
+    push_tool_output(lines, tool, width, verbose, spinner);
+}
+
+fn tool_target_summary(tool: &ToolView) -> String {
+    let args = &tool.input;
+    match tool.name.as_str() {
+        "read" => {
+            let path = arg_str(args, "path").unwrap_or("?");
+            let mut extra = Vec::new();
+            if let Some(offset) = args.get("offset").and_then(Value::as_u64) {
+                extra.push(format!("offset={offset}"));
+            }
+            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                extra.push(format!("limit={limit}"));
+            }
+            if extra.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}  ({})", extra.join(", "))
+            }
+        }
+        "glob" => {
+            let pattern = arg_str(args, "pattern").unwrap_or("?");
+            let path = arg_str(args, "path").unwrap_or(".");
+            format!("{pattern}  in {path}")
+        }
+        "grep" => {
+            let pattern = arg_str(args, "pattern").unwrap_or("?");
+            let path = arg_str(args, "path").unwrap_or(".");
+            let include = arg_str(args, "include")
+                .map(|g| format!("  include={g}"))
+                .unwrap_or_default();
+            format!("/{pattern}/  in {path}{include}")
+        }
+        "list" => arg_str(args, "path").unwrap_or(".").to_string(),
+        "todowrite" => {
+            let count = args
+                .get("todos")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("{count} item(s)")
+        }
+        "webfetch" => {
+            let url = arg_str(args, "url").unwrap_or("?");
+            let format = arg_str(args, "format").unwrap_or("markdown");
+            format!("{url}  as {format}")
+        }
+        "memory" => {
+            let action = arg_str(args, "action").unwrap_or("?");
+            let mut detail = String::new();
+            if let Some(kind) = arg_str(args, "kind") {
+                detail.push_str(&format!(" · {kind}"));
+            }
+            if let Some(query) = arg_str(args, "query") {
+                detail.push_str(&format!(" · \"{}\"", truncate(query, 60)));
+            }
+            if let Some(id) = arg_str(args, "id") {
+                detail.push_str(&format!(" · {id}"));
+            }
+            if let Some(title) = arg_str(args, "title") {
+                detail.push_str(&format!(" · {}", truncate(title, 60)));
+            } else if action == "remember" {
+                if let Some(content) = arg_str(args, "content") {
+                    detail.push_str(&format!(" · {}", truncate(content, 60)));
+                }
+            }
+            if let Some(content) =
+                arg_str(args, "content").filter(|_| matches!(action, "remember" | "update"))
+            {
+                if arg_str(args, "title").is_some() {
+                    detail.push_str(&format!(" · {}", truncate(content, 50)));
+                }
+            }
+            if let Some(tag) = arg_str(args, "tag") {
+                detail.push_str(&format!(" · #{tag}"));
+            }
+            if let Some(pinned) = args.get("pinned").and_then(Value::as_bool) {
+                if pinned {
+                    detail.push_str(" · pinned");
+                }
+            }
+            format!("{action}{detail}")
+        }
+        "lifecycle" => {
+            let action = arg_str(args, "action").unwrap_or("?");
+            let mut detail = String::new();
+            for (key, label) in [
+                ("id", "id"),
+                ("goal", "goal"),
+                ("status", "status"),
+                ("name", "name"),
+                ("target", "target"),
+                ("to", "to"),
+            ] {
+                if let Some(value) = arg_str(args, key) {
+                    detail.push_str(&format!(" · {label}={}", truncate(value, 48)));
+                }
+            }
+            if action == "plan" {
+                let tasks = args
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let criteria = args
+                    .get("criteria")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if tasks + criteria > 0 {
+                    detail.push_str(&format!(" · {tasks} task(s), {criteria} criteria"));
+                }
+            }
+            format!("{action}{detail}")
+        }
+        _ => compact_value(args, 140),
+    }
+}
+
+/// Optional dim second line for arguments not shown in the header.
+fn tool_detail_summary(tool: &ToolView) -> Option<String> {
+    let args = &tool.input;
+    match tool.name.as_str() {
+        "memory" if arg_str(args, "action") == Some("list") => {
+            let mut parts = Vec::new();
+            if let Some(kind) = arg_str(args, "kind") {
+                parts.push(format!("kind={kind}"));
+            }
+            if let Some(tag) = arg_str(args, "tag") {
+                parts.push(format!("tag={tag}"));
+            }
+            if let Some(run) = arg_str(args, "run_id") {
+                parts.push(format!("run={run}"));
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            }
+        }
+        "webfetch" => None,
+        "read" | "glob" | "grep" | "list" | "todowrite" | "memory" | "lifecycle" => None,
+        _ if !args.is_null() => Some(
+            if args.is_object() && args.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                String::new()
+            } else {
+                compact_value(args, 200)
+            },
+        ),
+        _ => None,
+    }
+}
+
+fn push_tool_output(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
+        lines.push(Line::from(Span::styled(
+            format!("        {} running...", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(Color::Yellow),
+        )));
+        return;
+    };
+    let color = if tool.is_error {
+        Color::Red
+    } else {
+        Color::DarkGray
+    };
+    let marker = if tool.is_error { "✗ " } else { "↳ " };
+    push_compact_output(lines, output, width, verbose, color, marker);
+}
+
+/// Render tool output lines: everything in verbose; a short preview in compact mode.
+fn push_compact_output(
+    lines: &mut Vec<Line<'static>>,
+    output: &str,
+    width: usize,
+    verbose: bool,
+    color: Color,
+    marker: &str,
+) {
+    let style = Style::default().fg(color);
+    let rendered = if verbose {
+        output.trim_end().to_string()
+    } else {
+        truncate(&output.replace('\n', " ⏎ "), 360)
+    };
+    let max_lines = if verbose { usize::MAX } else { 3 };
+    let available = width.saturating_sub(10).max(8);
+    let wrapped = wrap_text(&rendered, available);
+    for (index, line) in wrapped.iter().take(max_lines).enumerate() {
+        let lead = if index == 0 {
+            format!("      {marker}")
+        } else {
+            "        ".to_string()
+        };
+        lines.push(Line::from(Span::styled(format!("{lead}{line}"), style)));
+    }
+    if wrapped.len() > max_lines {
+        lines.push(Line::from(Span::styled(
+            format!("        … +{} more wrapped line(s)", wrapped.len() - max_lines),
+            style,
+        )));
+    }
+    if wrapped.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("      {marker}(empty output)"),
+            style,
+        )));
+    }
+}
+
+fn push_edit_tool(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let path = arg_str(&tool.input, "path").unwrap_or("?");
+    let old = arg_str(&tool.input, "oldString").unwrap_or("");
+    let new = arg_str(&tool.input, "newString").unwrap_or("");
+    let replace_all = tool
+        .input
+        .get("replaceAll")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let diff = diff_lines(old, new);
+    let removed = diff.iter().filter(|(tag, _)| *tag == '-').count();
+    let added = diff.iter().filter(|(tag, _)| *tag == '+').count();
+    let header_target = format!(
+        "{path}  (-{removed} +{added}){}",
+        if replace_all { "  all occurrences" } else { "" }
+    );
+    push_tool_header(
+        lines,
+        first,
+        "✎",
+        "edit",
+        &header_target,
+        Style::default().fg(Color::White),
+        width,
+    );
+    if !old.is_empty() || !new.is_empty() {
+        // Colored unified-style diff: red removed, green added, dim context.
+        // Verbose shows every diff line; compact caps at 14 lines.
+        let max_lines = if verbose { usize::MAX } else { 14 };
+        let mut shown = 0usize;
+        let mut skipped = 0usize;
+        let mut any_change = false;
+        for (tag, text) in &diff {
+            if *tag == '-' || *tag == '+' {
+                any_change = true;
+            }
+            if shown >= max_lines {
+                skipped += 1;
+                continue;
+            }
+            shown += 1;
+            let (marker, style) = match tag {
+                '-' => ("- ", style_err()),
+                '+' => ("+ ", style_ok()),
+                _ => ("  ", style_dim().add_modifier(Modifier::ITALIC)),
+            };
+            push_prefixed_wrapped(lines, &format!("      {marker}"), "        ", text, width, style);
+        }
+        if skipped > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("        … +{skipped} more diff line(s)"),
+                style_dim(),
+            )));
+        }
+        if !any_change {
+            lines.push(Line::from(Span::styled("        (no text change)", style_dim())));
+        }
+    }
+    // Footer: "Edited <path>: ..." or the permission/validation error.
+    if tool.done {
+        if let Some(output) = tool.output.as_deref() {
+            let color = if tool.is_error {
+                Color::Red
+            } else {
+                Color::DarkGray
+            };
+            if !output.trim().is_empty() {
+                push_compact_output(lines, output, width, verbose, color, "↳ ");
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("        {} applying edit...", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+}
+
+fn push_write_tool(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let path = arg_str(&tool.input, "path").unwrap_or("?");
+    let content = arg_str(&tool.input, "content").unwrap_or("");
+    let content_lines: Vec<&str> = if content.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect()
+    };
+    let header_target = format!(
+        "{path}  ({} line{})",
+        content_lines.len(),
+        if content_lines.len() == 1 { "" } else { "s" }
+    );
+    push_tool_header(
+        lines,
+        first,
+        "✎",
+        "write",
+        &header_target,
+        Style::default().fg(Color::White),
+        width,
+    );
+    if content_lines.is_empty() {
+        lines.push(Line::from(Span::styled("        (empty file)", style_dim())));
+    } else {
+        // New-file preview in green with "+" markers, like an OpenCode write diff.
+        let max_lines = if verbose { 80 } else { 6 };
+        for line in content_lines.iter().take(max_lines) {
+            push_prefixed_wrapped(lines, "      + ", "        ", line, width, style_ok());
+        }
+        if content_lines.len() > max_lines {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "        … +{} more line(s) (full content saved in the session)",
+                    content_lines.len() - max_lines
+                ),
+                style_dim(),
+            )));
+        }
+    }
+    if tool.done {
+        if let Some(output) = tool.output.as_deref() {
+            let color = if tool.is_error {
+                Color::Red
+            } else {
+                Color::DarkGray
+            };
+            push_compact_output(
+                lines,
+                output,
+                width,
+                verbose,
+                color,
+                if tool.is_error { "✗ " } else { "↳ " },
+            );
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("        {} writing file...", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+}
+
+fn push_bash_tool(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolView,
+    first: &mut bool,
+    width: usize,
+    verbose: bool,
+    spinner: usize,
+) {
+    let command = arg_str(&tool.input, "command").unwrap_or("");
+    let timeout = tool.input.get("timeout").and_then(Value::as_u64);
+    let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
+    push_tool_header(lines, first, "▶", "bash", &target, style_dim(), width);
+    // Show the full command on its own shell-prompt line.
+    push_prefixed_wrapped(
+        lines,
+        "      $ ",
+        "        ",
+        command,
+        width,
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+    );
+    let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
+        lines.push(Line::from(Span::styled(
+            format!("        {} running...", SPINNER[spinner % SPINNER.len()]),
+            Style::default().fg(Color::Yellow),
+        )));
+        return;
+    };
+    if tool.is_error {
+        push_compact_output(lines, output, width, verbose, Color::Red, "✗ ");
+        return;
+    }
+    // BashTool prefixes "exit_code: N\n"; show a colored status badge and the rest as output.
+    let (status_line, body) = match output.split_once('\n') {
+        Some((first_line, rest)) if first_line.starts_with("exit_code: ") => (Some(first_line), rest),
+        _ => (None, output),
+    };
+    if let Some(status) = status_line {
+        let code = status.trim_start_matches("exit_code: ").trim();
+        let (badge, style) = if code == "0" {
+            ("✓ exit 0".to_string(), style_ok().add_modifier(Modifier::BOLD))
+        } else if code == "-1" {
+            (
+                "✗ killed (timeout)".to_string(),
+                style_err().add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (format!("✗ exit {code}"), style_err().add_modifier(Modifier::BOLD))
+        };
+        lines.push(Line::from(Span::styled(format!("      {badge}"), style)));
+    }
+    if !body.trim().is_empty() {
+        push_compact_output(lines, body, width, verbose, Color::DarkGray, "  ");
+    }
 }
 
 fn push_live_lines(
@@ -1444,9 +2017,12 @@ const HELP_TEXT: &str = "Slash commands:
   /compact                    explain automatic context compaction
   /quit or /exit              quit
 
-Verbose view is ON by default, matching OpenCode: every reasoning/thinking token from the model and
-complete tool inputs/outputs stream into the conversation. Use /verbose off for compact previews.
-Keys: Enter send · Esc cancel turn/clear input · PgUp/PgDn scroll · Ctrl+U clear input · Ctrl+C cancel/quit · Ctrl+D quit
+Verbose view is ON by default, matching OpenCode: every reasoning/thinking token from the model,
+formatted tool cards (edit/write show colored diffs) and complete tool outputs stream into the chat.
+Use /verbose off for compact previews.
+Keys: Enter send · Esc cancel turn/clear input · PgUp/PgDn · ↑/↓ (Shift=10) · mouse wheel scroll chat ·
+Ctrl+Home top · Ctrl+End follow bottom · Ctrl+U clear input · Ctrl+C cancel/quit · Ctrl+D quit
+When scrolled up, the conversation title shows how many lines below the live end you are.
 Permission modal: y/Enter allow · n/Esc deny · Ctrl+C deny & cancel.";
 
 #[cfg(test)]
@@ -1745,8 +2321,8 @@ mod tests {
             "full tool output must be visible"
         );
         assert!(
-            verbose_text.contains("\"offset\":1"),
-            "full tool input must be visible"
+            verbose_text.contains("offset=1") && verbose_text.contains("src/main.rs"),
+            "full tool input details must be visible: {verbose_text}"
         );
         assert!(
             verbose_text.contains("tool output line"),
@@ -1935,5 +2511,298 @@ mod tests {
             "{:?}",
             app.notices.last()
         );
+    }
+
+    fn flatten(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn line_fg(lines: &[Line<'static>], needle: &str) -> Option<Color> {
+        lines.iter().find_map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if text.contains(needle) {
+                line.spans.iter().find_map(|s| s.style.fg)
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn diff_lines_compute_lcs_markers() {
+        assert_eq!(
+            diff_lines("a\nb\nc", "a\nx\nc"),
+            vec![
+                (' ', "a".to_string()),
+                ('-', "b".to_string()),
+                ('+', "x".to_string()),
+                (' ', "c".to_string())
+            ]
+        );
+        assert_eq!(diff_lines("same", "same"), vec![(' ', "same".to_string())]);
+        let big_old = "old\n".repeat(600);
+        let big_new = "new\n".repeat(600);
+        let fallback = diff_lines(&big_old, &big_new);
+        assert!(fallback.iter().any(|(tag, _)| *tag == '-') && fallback.iter().any(|(tag, _)| *tag == '+'));
+    }
+
+    #[test]
+    fn tool_cards_render_edit_diff_write_preview_and_bash_status() {
+        // Edit: colored +/- diff, no raw JSON blobs.
+        let edit = ToolView {
+            call_id: "c1".into(),
+            name: "edit".into(),
+            input: json!({
+                "path": "src/lib.rs",
+                "oldString": "let x = 1;\nlet y = 2;",
+                "newString": "let x = 3;\nlet y = 2;"
+            }),
+            output: Some("Edited src/lib.rs: replaced 1 occurrence".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "Applying the fix", "", &[edit], 100, None, true);
+        let text = flatten(&lines);
+        assert!(text.contains("✎ edit src/lib.rs  (-1 +1)"), "{text}");
+        assert!(
+            text.contains("- let x = 1;"),
+            "removed line must be visible: {text}"
+        );
+        assert!(
+            text.contains("+ let x = 3;"),
+            "added line must be visible: {text}"
+        );
+        assert!(
+            text.contains("  let y = 2;"),
+            "context line must be visible: {text}"
+        );
+        assert!(
+            !text.contains("oldString") && !text.contains("{\"path\""),
+            "raw JSON blob leaked: {text}"
+        );
+        assert!(text.contains("Edited src/lib.rs"), "{text}");
+        assert_eq!(
+            line_fg(&lines, "- let x = 1;"),
+            Some(Color::Red),
+            "removed diff line should be red"
+        );
+        assert_eq!(
+            line_fg(&lines, "+ let x = 3;"),
+            Some(Color::Green),
+            "added diff line should be green"
+        );
+
+        // Write: green "+" preview and line count header.
+        let write = ToolView {
+            call_id: "c2".into(),
+            name: "write".into(),
+            input: json!({"path": "notes/a.txt", "content": "line one\nline two"}),
+            output: Some("Created notes/a.txt (17 bytes, 2 lines)".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "", "", &[write], 100, None, true);
+        let text = flatten(&lines);
+        assert!(text.contains("✎ write notes/a.txt  (2 lines)"), "{text}");
+        assert!(
+            text.contains("+ line one") && text.contains("+ line two"),
+            "{text}"
+        );
+        assert_eq!(
+            line_fg(&lines, "+ line two"),
+            Some(Color::Green),
+            "write preview should be green"
+        );
+
+        // Bash: shell prompt, colored exit badge and output.
+        let bash = ToolView {
+            call_id: "c3".into(),
+            name: "bash".into(),
+            input: json!({"command": "cargo test --workspace"}),
+            output: Some("exit_code: 0\nrunning 5 tests\nall passed".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "", "", &[bash], 100, None, true);
+        let text = flatten(&lines);
+        assert!(text.contains("▶ bash"), "{text}");
+        assert!(text.contains("$ cargo test --workspace"), "{text}");
+        assert!(text.contains("✓ exit 0"), "{text}");
+        assert!(text.contains("all passed"), "{text}");
+        assert_eq!(line_fg(&lines, "✓ exit 0"), Some(Color::Green));
+
+        let failing = ToolView {
+            call_id: "c4".into(),
+            name: "bash".into(),
+            input: json!({"command": "false"}),
+            output: Some("exit_code: 7\nboom".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "", "", &[failing], 100, None, true);
+        let text = flatten(&lines);
+        assert!(text.contains("✗ exit 7") && text.contains("boom"), "{text}");
+        assert_eq!(line_fg(&lines, "✗ exit 7"), Some(Color::Red));
+
+        // Compact mode truncates long edit diffs and says how many lines were hidden.
+        let big_old: Vec<String> = (0..30).map(|i| format!("old line {i}")).collect();
+        let big_new: Vec<String> = (0..30).map(|i| format!("new line {i}")).collect();
+        let big_edit = ToolView {
+            call_id: "c5".into(),
+            name: "edit".into(),
+            input: json!({"path": "big.rs", "oldString": big_old.join("\n"), "newString": big_new.join("\n")}),
+            output: Some("Edited big.rs: replaced 1 occurrence".into()),
+            is_error: true,
+            done: true,
+        };
+        let mut compact = Vec::new();
+        push_assistant_lines(
+            &mut compact,
+            "",
+            "",
+            std::slice::from_ref(&big_edit),
+            100,
+            None,
+            false,
+        );
+        let compact_text = flatten(&compact);
+        assert!(compact_text.contains("more diff line(s)"), "{compact_text}");
+        assert!(
+            !compact_text.contains("new line 29"),
+            "compact mode should hide the tail: {compact_text}"
+        );
+        let mut verbose = Vec::new();
+        push_assistant_lines(&mut verbose, "", "", &[big_edit], 100, None, true);
+        let verbose_text = flatten(&verbose);
+        assert!(
+            verbose_text.contains("new line 29"),
+            "verbose mode should show the whole diff"
+        );
+
+        // Memory/lifecycle/read/glob headers are human summaries, not raw JSON.
+        let memory = ToolView {
+            call_id: "c6".into(),
+            name: "memory".into(),
+            input: json!({"action": "remember", "kind": "preference", "title": "Rust only", "content": "Prefer Rust"}),
+            output: Some("Remembered:\n[mem_1] Rust only".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "", "", &[memory], 100, None, true);
+        let text = flatten(&lines);
+        assert!(
+            text.contains("◆ memory remember · preference · Rust only"),
+            "{text}"
+        );
+        assert!(text.contains("↳ Remembered:"), "{text}");
+
+        let grep = ToolView {
+            call_id: "c7".into(),
+            name: "grep".into(),
+            input: json!({"pattern": "fn main", "path": "src", "include": "*.rs"}),
+            output: Some("src/main.rs:1: fn main() {".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(&mut lines, "", "", &[grep], 100, None, true);
+        let text = flatten(&lines);
+        assert!(text.contains("⌕ grep /fn main/  in src  include=*.rs"), "{text}");
+        assert!(text.contains("src/main.rs:1: fn main() {"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn scroll_keys_wheel_and_indicator_work_across_long_conversations() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        // Fill the conversation with more lines than the 20-row viewport.
+        app.items = (0..40)
+            .map(|index| Item::User(format!("message {index} {}", "scrollable content ".repeat(12))))
+            .collect();
+        app.follow = true;
+
+        let text = render_text(&mut app, 100, 20);
+        let max_scroll = app.last_max_scroll;
+        assert!(max_scroll > 40, "expected a long scrollback, got {max_scroll}");
+        assert!(app.follow);
+        assert!(
+            !text.contains("lines below"),
+            "bottom view should not show a scroll indicator: {text}"
+        );
+
+        // PageUp leaves follow mode, shows the indicator and moves up by a viewport.
+        app.handle_key(key(KeyCode::PageUp)).await.unwrap();
+        assert!(!app.follow);
+        assert!(app.scroll < max_scroll);
+        let text = render_text(&mut app, 100, 20);
+        assert!(
+            text.contains("lines below"),
+            "scrolled view should show how far below: {text}"
+        );
+        assert!(text.contains("PgUp"), "{text}");
+
+        // Up/Down scroll by 3 lines without touching the input cursor.
+        let before = app.scroll;
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.scroll, before.saturating_sub(3));
+        let after_up = app.scroll;
+        app.handle_key(key(KeyCode::Down)).await.unwrap();
+        assert_eq!(app.scroll, (after_up + 3).min(max_scroll));
+
+        // Ctrl+Home jumps to the top (and clamps there), Ctrl+End returns to live follow.
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+        let text = render_text(&mut app, 100, 20);
+        assert!(text.contains(&format!("↑ {max_scroll} lines below")), "{text}");
+        app.scroll_up(10);
+        assert_eq!(app.scroll, 0);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.follow);
+        assert_eq!(app.scroll, max_scroll);
+        let text = render_text(&mut app, 100, 20);
+        assert!(
+            !text.contains("lines below"),
+            "follow mode hides the indicator: {text}"
+        );
+
+        // Mouse-wheel handlers reuse scroll_up/scroll_down: 3 lines per notch.
+        app.scroll_up(3);
+        assert!(!app.follow);
+        assert_eq!(app.scroll, max_scroll.saturating_sub(3));
+        app.scroll_up(3);
+        assert_eq!(app.scroll, max_scroll.saturating_sub(6));
+        app.scroll_down(6);
+        assert!(app.follow);
+        assert_eq!(app.scroll, max_scroll);
+
+        // PageDown from the top advances one viewport.
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        let viewport = app.last_chat_height;
+        app.handle_key(key(KeyCode::PageDown)).await.unwrap();
+        assert_eq!(app.scroll, viewport.min(max_scroll));
+
+        // Home/End without Ctrl still edit the input cursor rather than scrolling.
+        app.handle_key(key(KeyCode::End)).await.unwrap();
+        assert_eq!(app.cursor, app.input.len());
+        app.handle_key(key(KeyCode::Home)).await.unwrap();
+        assert_eq!(app.cursor, 0);
     }
 }
