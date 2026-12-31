@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  check:
+    name: Rust checks (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format, clippy, tests, release build
+        run: cargo xtask check
+      - name: Memory benchmark (idle TUI <= 50 MiB)
+        run: cargo xtask bench-memory --compare-opencode --limit-mib 50
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-linux-x86_64
+          path: target/release/ocr
+          if-no-files-found: error

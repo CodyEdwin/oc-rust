@@ -1,0 +1,21 @@
+[package]
+name = "ocr-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenCode Console OAuth device flow and credential storage for ocr"
+
+[dependencies]
+ocr-config = { path = "../ocr-config" }
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

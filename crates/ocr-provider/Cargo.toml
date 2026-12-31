@@ -1,0 +1,24 @@
+[package]
+name = "ocr-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model catalog and streaming protocol clients for OpenCode Go, OpenAI, Anthropic and Gemini"
+
+[dependencies]
+ocr-auth = { path = "../ocr-auth" }
+ocr-config = { path = "../ocr-config" }
+bytes = "1.9"
+chrono.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

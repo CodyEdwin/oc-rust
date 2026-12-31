@@ -1,0 +1,626 @@
+//! Streaming tool-calling agent runtime for `ocr`.
+//!
+//! `AgentRuntime` wires together configuration, credentials, the provider
+//! client, per-project memory, tools, lifecycle state and session persistence.
+//! Each user turn streams assistant text/reasoning, executes tool calls under
+//! the agent's permission policy, feeds results back to the model and repeats
+//! until a final answer (or `max_steps`).
+
+pub mod prompt;
+
+use futures_util::StreamExt;
+use ocr_auth::AuthStore;
+use ocr_config::{discover_instructions, load_agents, AgentDef, Config, Paths};
+use ocr_memory::MemoryStore;
+use ocr_provider::{ChatRequest, ProviderClient, ProviderError, StreamEvent};
+use ocr_session::{Message, Part, Session, SessionError, SessionStore, TokenTotals};
+use ocr_tools::{Approver, ToolContext, ToolError, ToolRegistry};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::{mpsc, Mutex};
+
+/// Default maximum model/tool steps in one user turn.
+pub const DEFAULT_MAX_STEPS: usize = 24;
+/// Maximum memory digest characters injected into each system prompt.
+pub const MEMORY_DIGEST_CHARS: usize = 4_500;
+
+/// Errors from configuring or running an agent turn.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    /// Workspace path could not be prepared.
+    #[error("workspace error at {path}: {source}")]
+    Workspace {
+        /// Involved path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+    /// Data directory setup failed.
+    #[error("storage error at {path}: {source}")]
+    Storage {
+        /// Involved path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+    /// Session persistence failure.
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    /// Provider/catalog/auth failure.
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    /// Memory store failure.
+    #[error("memory error: {0}")]
+    Memory(#[from] ocr_memory::MemoryError),
+    /// Requested agent name is not available.
+    #[error("unknown agent `{0}`; available: autopilot, plan, build, verify, debug, review, release, operate, general, explore (plus custom markdown agents)")]
+    UnknownAgent(String),
+    /// Prompt was empty and the session has no content.
+    #[error("prompt is empty")]
+    EmptyPrompt,
+    /// Tool loop hit its step limit without a final answer.
+    #[error("agent stopped after {0} steps without a final answer; raise max_steps or narrow the request")]
+    MaxSteps(usize),
+}
+
+/// Events emitted by a running turn (consumed by CLI and TUI).
+#[derive(Clone, Debug)]
+pub enum AgentEvent {
+    /// Visible assistant text delta.
+    TextDelta(String),
+    /// Reasoning delta.
+    ReasoningDelta(String),
+    /// A tool call is starting.
+    ToolStart {
+        /// Provider call id.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// Parsed input (or raw string when parsing failed).
+        input: Value,
+    },
+    /// A tool call finished (success or error).
+    ToolEnd {
+        /// Provider call id.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// Output or error text.
+        output: String,
+        /// True when the call was denied or failed.
+        is_error: bool,
+    },
+    /// Token usage for the step just completed.
+    Usage(TokenTotals),
+    /// One model/tool step was persisted.
+    StepFinished {
+        /// 1-based step number.
+        step: usize,
+        /// Persisted assistant message id.
+        message_id: String,
+    },
+    /// Final answer for the turn (persisted).
+    TurnFinished {
+        /// Persisted assistant message id.
+        message_id: String,
+        /// Provider finish reason.
+        finish_reason: Option<String>,
+    },
+    /// Fatal runtime/provider error for this turn.
+    Error(String),
+}
+
+/// Summary of a completed turn.
+#[derive(Clone, Debug)]
+pub struct TurnOutcome {
+    /// Final assistant message id.
+    pub assistant_message_id: String,
+    /// Final visible answer text.
+    pub text: String,
+    /// Total tool calls across all steps.
+    pub tool_calls: usize,
+    /// Number of model steps.
+    pub steps: usize,
+    /// Token usage summed across steps.
+    pub usage: TokenTotals,
+    /// Finish reason of the final step.
+    pub finish_reason: Option<String>,
+}
+
+/// Options for one [`AgentRuntime::run_turn`] call.
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    /// Agent name; empty selects the configured default (autopilot).
+    pub agent: String,
+    /// Explicit model reference; `None` reuses the session model or config default.
+    pub model: Option<String>,
+    /// Override permission auto-approval; `None` uses the agent's setting.
+    pub auto_approve: Option<bool>,
+    /// Maximum model/tool steps.
+    pub max_steps: usize,
+    /// Optional output token cap.
+    pub max_tokens: Option<u32>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f32>,
+    /// Optional reasoning effort.
+    pub reasoning_effort: Option<String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            agent: String::new(),
+            model: None,
+            auto_approve: None,
+            max_steps: DEFAULT_MAX_STEPS,
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        }
+    }
+}
+
+/// Fully wired runtime shared by `ocr run`, `ocr tui` and tests.
+pub struct AgentRuntime {
+    workspace: PathBuf,
+    config: Arc<Config>,
+    paths: Paths,
+    provider: ProviderClient,
+    session_store: SessionStore,
+    memory: Arc<Mutex<MemoryStore>>,
+    tools: ToolRegistry,
+    agents: Vec<AgentDef>,
+    http: reqwest::Client,
+}
+
+impl AgentRuntime {
+    /// Build the runtime for `workspace`.
+    pub fn new(
+        workspace: impl AsRef<Path>,
+        config: Config,
+        paths: Paths,
+        auth: Arc<Mutex<AuthStore>>,
+        http: reqwest::Client,
+    ) -> Result<Self, AgentError> {
+        let requested = workspace.as_ref();
+        let workspace = std::fs::canonicalize(requested).map_err(|source| AgentError::Workspace {
+            path: requested.to_path_buf(),
+            source,
+        })?;
+        paths.ensure_data_dirs().map_err(|source| AgentError::Storage {
+            path: paths.data_dir.clone(),
+            source,
+        })?;
+        let config = Arc::new(config);
+        let memory = Arc::new(Mutex::new(MemoryStore::open(&workspace, &paths)?));
+        let provider = ProviderClient::new(http.clone(), auth, config.clone(), paths.clone());
+        let session_store = SessionStore::new(&paths);
+        let tools = ToolRegistry::builtin(memory.clone());
+        let agents = load_agents(&workspace, &paths, &config);
+        Ok(Self {
+            workspace,
+            config,
+            paths,
+            provider,
+            session_store,
+            memory,
+            tools,
+            agents,
+            http,
+        })
+    }
+
+    /// Override the Go inference root (tests and self-hosted gateways).
+    pub fn with_go_base(mut self, go_base: impl Into<String>) -> Self {
+        self.provider = self.provider.with_go_base(go_base);
+        self
+    }
+
+    /// Override provider retry count.
+    pub fn with_max_retries(mut self, retries: usize) -> Self {
+        self.provider = self.provider.with_max_retries(retries);
+        self
+    }
+
+    /// Canonical workspace root.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Configuration in use.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Data/config/cache paths.
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Provider client (catalog, streaming, usage).
+    pub fn provider(&self) -> &ProviderClient {
+        &self.provider
+    }
+
+    /// Session store.
+    pub fn session_store(&self) -> &SessionStore {
+        &self.session_store
+    }
+
+    /// Shared per-project memory store.
+    pub fn memory(&self) -> Arc<Mutex<MemoryStore>> {
+        self.memory.clone()
+    }
+
+    /// Shared HTTP client.
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Loaded built-in and markdown agents.
+    pub fn agents(&self) -> &[AgentDef] {
+        &self.agents
+    }
+
+    /// Resolve an agent definition (empty name -> configured default).
+    pub fn resolve_agent(&self, name: &str) -> Result<&AgentDef, AgentError> {
+        let wanted = if name.trim().is_empty() {
+            self.config.selected_agent()
+        } else {
+            name.trim().to_string()
+        };
+        self.agents
+            .iter()
+            .find(|agent| agent.name == wanted)
+            .ok_or(AgentError::UnknownAgent(wanted))
+    }
+
+    /// Create a new persisted session.
+    pub fn create_session(&self, agent: &str, model: Option<&str>) -> Result<Session, AgentError> {
+        let agent_def = self.resolve_agent(agent)?;
+        let reference = model
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_def.model.clone())
+            .unwrap_or_else(|| self.config.selected_model());
+        Ok(self
+            .session_store
+            .create(&self.workspace, Some(&reference), &agent_def.name)?)
+    }
+
+    /// Load a session by id.
+    pub fn load_session(&self, id: &str) -> Result<Session, AgentError> {
+        Ok(self.session_store.load(id)?)
+    }
+
+    /// Current memory + lifecycle digest.
+    pub async fn memory_digest(&self, session_id: &str) -> Result<String, AgentError> {
+        let mut memory = self.memory.lock().await;
+        Ok(memory.digest(MEMORY_DIGEST_CHARS, Some(session_id))?)
+    }
+
+    /// Execute one user turn: append the prompt, stream model output, run tools
+    /// and persist each step. Progress is emitted on `events`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn(
+        &self,
+        session: &mut Session,
+        prompt: &str,
+        options: RunOptions,
+        approver: Arc<dyn Approver>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let agent = self.resolve_agent(&options.agent)?.clone();
+        if prompt.trim().is_empty() && session.messages.is_empty() {
+            return Err(AgentError::EmptyPrompt);
+        }
+        let reference = if let Some(model) = options.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            model.trim().to_string()
+        } else if !session.messages.is_empty()
+            && session
+                .meta
+                .model
+                .as_deref()
+                .map(|m| !m.trim().is_empty())
+                .unwrap_or(false)
+        {
+            session.meta.model.clone().unwrap_or_default()
+        } else {
+            agent
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| self.config.selected_model())
+        };
+        let model = self.provider.resolve_model(&reference, false).await?;
+        session.meta.model = Some(model.reference());
+        session.meta.agent = Some(agent.name.clone());
+        if !prompt.trim().is_empty() {
+            let user_message = Message::user(prompt);
+            self.session_store.append_message(session, user_message)?;
+        } else {
+            self.session_store.save_meta(&session.meta)?;
+        }
+        let instructions = discover_instructions(&self.workspace, &self.paths, &self.config);
+        let auto_approve = options.auto_approve.unwrap_or(agent.auto_approve);
+        let tool_specs = self.tools.specs(|name| agent.allows_tool(name));
+        let max_steps = options.max_steps.max(1);
+        let mut turn_usage = TokenTotals::default();
+        let mut total_tool_calls = 0usize;
+
+        for step in 0..max_steps {
+            // Rebuild the digest every step so lifecycle/memory tool calls are reflected immediately.
+            let digest = {
+                let mut memory = self.memory.lock().await;
+                memory.digest(MEMORY_DIGEST_CHARS, Some(&session.meta.id))?
+            };
+            let system = prompt::build_system_prompt(
+                &agent,
+                &self.config,
+                &self.workspace,
+                &model,
+                &instructions,
+                &digest,
+            );
+            let transcript = prompt::fit_transcript(
+                prompt::transcript_messages(session),
+                prompt::transcript_budget(&model),
+            );
+            let request = ChatRequest {
+                model: model.clone(),
+                session_id: session.meta.id.clone(),
+                system,
+                messages: transcript,
+                tools: tool_specs.clone(),
+                max_tokens: options.max_tokens,
+                temperature: options.temperature,
+                reasoning_effort: options.reasoning_effort.clone(),
+            };
+            let mut stream = match self.provider.stream(request).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = events.send(AgentEvent::Error(error.to_string()));
+                    return Err(error.into());
+                }
+            };
+
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut partials: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+            let mut stream_usage: Option<TokenTotals> = None;
+            let mut finish_reason: Option<String> = None;
+            let mut stream_error: Option<ProviderError> = None;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamEvent::TextDelta(delta)) => {
+                        text.push_str(&delta);
+                        let _ = events.send(AgentEvent::TextDelta(delta));
+                    }
+                    Ok(StreamEvent::ReasoningDelta(delta)) => {
+                        reasoning.push_str(&delta);
+                        let _ = events.send(AgentEvent::ReasoningDelta(delta));
+                    }
+                    Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                    }) => {
+                        let entry = partials.entry(index).or_default();
+                        if let Some(id) = id.filter(|s| !s.is_empty()) {
+                            entry.id = Some(id);
+                        }
+                        if let Some(name) = name.filter(|s| !s.is_empty()) {
+                            entry.name.push_str(&name);
+                        }
+                        entry.arguments.push_str(&arguments_delta);
+                    }
+                    Ok(StreamEvent::Usage(usage)) => {
+                        stream_usage = Some(TokenTotals {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cache_read_tokens: usage.cache_read_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                        });
+                    }
+                    Ok(StreamEvent::Finish { reason }) => {
+                        finish_reason = reason;
+                    }
+                    Err(error) => {
+                        stream_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = stream_error {
+                let _ = events.send(AgentEvent::Error(error.to_string()));
+                return Err(error.into());
+            }
+            if let Some(usage) = &stream_usage {
+                turn_usage.add(usage);
+                let _ = events.send(AgentEvent::Usage(turn_usage.clone()));
+            }
+
+            // Finalize tool calls in provider index order.
+            let mut calls: Vec<ParsedCall> = Vec::new();
+            for (position, (_, partial)) in partials.into_iter().enumerate() {
+                if partial.name.trim().is_empty() {
+                    continue;
+                }
+                let raw = if partial.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    partial.arguments
+                };
+                let call_id = partial
+                    .id
+                    .unwrap_or_else(|| format!("call_{}_{}", step + 1, position + 1));
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(value) if value.is_object() => calls.push(ParsedCall {
+                        call_id,
+                        name: partial.name,
+                        input: value,
+                        parse_error: None,
+                    }),
+                    Ok(value) => calls.push(ParsedCall {
+                        call_id,
+                        name: partial.name,
+                        input: value,
+                        parse_error: Some("tool arguments must be a JSON object".into()),
+                    }),
+                    Err(error) => calls.push(ParsedCall {
+                        call_id,
+                        name: partial.name.clone(),
+                        input: json!({ "_raw": raw }),
+                        parse_error: Some(format!("invalid JSON arguments for {}: {error}", partial.name)),
+                    }),
+                }
+            }
+
+            if calls.is_empty() {
+                // Final answer for this turn.
+                let mut assistant = Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
+                if !reasoning.is_empty() {
+                    assistant.parts.push(Part::reasoning(reasoning.clone()));
+                }
+                if !text.is_empty() {
+                    assistant.parts.push(Part::text(text.clone()));
+                }
+                assistant.usage = stream_usage;
+                let message_id = assistant.id.clone();
+                self.session_store.append_message(session, assistant)?;
+                let _ = events.send(AgentEvent::TurnFinished {
+                    message_id: message_id.clone(),
+                    finish_reason: finish_reason.clone(),
+                });
+                return Ok(TurnOutcome {
+                    assistant_message_id: message_id,
+                    text,
+                    tool_calls: total_tool_calls,
+                    steps: step + 1,
+                    usage: turn_usage,
+                    finish_reason,
+                });
+            }
+
+            let mut assistant = Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
+            if !reasoning.is_empty() {
+                assistant.parts.push(Part::reasoning(reasoning.clone()));
+            }
+            if !text.is_empty() {
+                assistant.parts.push(Part::text(text.clone()));
+            }
+            let tool_ctx = ToolContext {
+                workspace: &self.workspace,
+                session_id: &session.meta.id,
+                memory: &self.memory,
+                permissions: &self.config.permission,
+                auto_approve,
+                approver: approver.as_ref(),
+                http: &self.http,
+            };
+            for call in calls {
+                total_tool_calls += 1;
+                let _ = events.send(AgentEvent::ToolStart {
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
+                let result: Result<String, ToolError> = if let Some(error) = call.parse_error.clone() {
+                    Err(ToolError::Invalid(error))
+                } else if !agent.allows_tool(&call.name) {
+                    Err(ToolError::Denied(format!(
+                        "tool `{}` is not available for agent `{}`",
+                        call.name, agent.name
+                    )))
+                } else {
+                    self.tools
+                        .execute(&call.name, call.input.clone(), &tool_ctx)
+                        .await
+                };
+                match result {
+                    Ok(output) => {
+                        let _ = events.send(AgentEvent::ToolEnd {
+                            call_id: call.call_id.clone(),
+                            name: call.name.clone(),
+                            output: output.clone(),
+                            is_error: false,
+                        });
+                        assistant.parts.push(Part::Tool {
+                            call_id: call.call_id,
+                            name: call.name,
+                            input: call.input,
+                            output: Some(output),
+                            error: None,
+                            status: "completed".into(),
+                        });
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let _ = events.send(AgentEvent::ToolEnd {
+                            call_id: call.call_id.clone(),
+                            name: call.name.clone(),
+                            output: message.clone(),
+                            is_error: true,
+                        });
+                        assistant.parts.push(Part::Tool {
+                            call_id: call.call_id,
+                            name: call.name,
+                            input: call.input,
+                            output: None,
+                            error: Some(message),
+                            status: "error".into(),
+                        });
+                    }
+                }
+            }
+            assistant.usage = stream_usage;
+            let message_id = assistant.id.clone();
+            self.session_store.append_message(session, assistant)?;
+            let _ = events.send(AgentEvent::StepFinished {
+                step: step + 1,
+                message_id,
+            });
+        }
+
+        let error = AgentError::MaxSteps(max_steps);
+        let _ = events.send(AgentEvent::Error(error.to_string()));
+        Err(error)
+    }
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+struct ParsedCall {
+    call_id: String,
+    name: String,
+    input: Value,
+    parse_error: Option<String>,
+}
+
+/// Helper for callers that want to build a request without running the loop.
+pub fn tool_names_for_agent(registry: &ToolRegistry, agent: &AgentDef) -> Vec<&'static str> {
+    registry
+        .names()
+        .into_iter()
+        .filter(|name| agent.allows_tool(name))
+        .collect()
+}
+
+/// Convenience conversion from provider usage to session totals (re-exported for TUI).
+pub fn usage_totals(usage: ocr_provider::Usage) -> TokenTotals {
+    TokenTotals {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+    }
+}

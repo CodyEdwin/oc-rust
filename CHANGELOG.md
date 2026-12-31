@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to `ocr` are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] — 2026-12-31
+
+First public release. Author: **Cody Reichenbach**.
+
+### Added
+
+- **OpenCode Go subscription support** via the real Console device OAuth flow
+  (`opencode-cli`, org selection, polling, token refresh rotation, revocation),
+  API-key login, 0600 credential storage and the `/v1/usage` limits endpoint.
+- **Streaming inference** for all four Go protocols: OpenAI Chat Completions,
+  OpenAI Responses, Anthropic Messages and Gemini `streamGenerateContent`, with a
+  shared SSE decoder, retry handling, stable `x-opencode-session` headers and a
+  live `/v1/models` catalog with cache and offline fallback.
+- **Autopilot-first agents**: `autopilot` is the default and auto-approves asks
+  unless a rule denies them. Also built in: `plan`, `build`, `verify`, `debug`,
+  `review`, `release`, `operate`, `general`, `explore`; custom markdown agents.
+- **Configurable name**: `user_name` (default `Cody Reichenbach`) and
+  `OCR_USER_NAME` tell every agent how to address the user, in replies and reasoning.
+- **Always-on memory**: built-in `ocr-memory` SQLite store per project, ten
+  `memory` actions, lifecycle sync, bounded digest injected into every system
+  prompt, and mandatory memory instructions/tool access for every agent.
+- **Lifecycle workflow**: durable `.ocr/lifecycle` state machine, lifecycle gates,
+  and a model-callable `lifecycle` tool with start/status/plan/task/criterion/
+  evidence/decision/root_cause/finding/advance/block.
+- **Tools with permissions**: read, write, edit, bash, glob, grep, list, todowrite,
+  webfetch, memory and lifecycle; allow/ask/deny rules with patterns.
+- **Sessions**: compact JSON metadata + JSONL transcripts, local titles, token
+  accounting, resume, list/show/rename/delete/export, per-session `stats`.
+- **Interfaces**: `ocr run` headless streaming, `ocr tui` interactive ratatui UI
+  (streaming, reasoning, tool activity, sidebar, scrollback, permission modal,
+  slash commands), `auth`, `models`, `sessions`, `stats`, `agents`.
+- **Rust-only tooling**: `cargo xtask build|check|bench-memory`; no Python or
+  shell helper scripts. `AGENTS.md` records the rule for every AI contributor:
+  Rust for build/debug tooling, C where comfortable, Gradle/Groovy for Java.
+- **Documentation**: README, architecture, parity/roadmap, memory benchmark report,
+  MIT license naming Cody Reichenbach.
+- **CI**: GitHub Actions for checks, memory budget and artifact upload; release
+  workflow for tagged binaries.
+
+[0.1.0]: https://github.com/CodyEdwin/oc-rust/releases/tag/v0.1.0

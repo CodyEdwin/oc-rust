@@ -1,0 +1,3 @@
+[alias]
+# Rust-only project tooling: `cargo xtask build|check|bench-memory`.
+xtask = "run --package xtask --"

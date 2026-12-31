@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+authors = ["Cody Reichenbach"]
+license = "MIT"
+repository = "https://github.com/CodyEdwin/oc-rust"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+futures-util = "0.3"
+globset = "0.4"
+libc = "0.2"
+ignore = "0.4"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rpassword = "7.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["macros", "rt", "fs", "process", "time", "sync", "io-util", "signal"] }
+unicode-width = "0.2"
+
+[profile.release]
+# Optimise for a small resident binary; there is no runtime or daemon beside `ocr`.
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+# Keep debug builds light enough for constrained machines and CI runners.
+debug = 1
+incremental = true

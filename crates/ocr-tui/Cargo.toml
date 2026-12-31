@@ -1,0 +1,30 @@
+[package]
+name = "ocr-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-memory terminal UI for ocr built on ratatui"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ocr-agent = { path = "../ocr-agent" }
+ocr-auth = { path = "../ocr-auth" }
+ocr-config = { path = "../ocr-config" }
+ocr-memory = { path = "../ocr-memory" }
+ocr-provider = { path = "../ocr-provider" }
+ocr-session = { path = "../ocr-session" }
+ocr-tools = { path = "../ocr-tools" }
+ratatui.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

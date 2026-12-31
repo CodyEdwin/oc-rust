@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  release:
+    name: Build and publish Linux x86_64 binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify before publishing
+        run: cargo xtask check
+      - name: Verify memory budget
+        run: cargo xtask bench-memory --limit-mib 50
+      - name: Package binary and checksum
+        run: |
+          mkdir -p dist
+          cp target/release/ocr dist/ocr-linux-x86_64
+          strip dist/ocr-linux-x86_64 || true
+          (cd dist && sha256sum ocr-linux-x86_64 > ocr-linux-x86_64.sha256)
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "ocr $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/ocr-linux-x86_64 dist/ocr-linux-x86_64.sha256 --clobber

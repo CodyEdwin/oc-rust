@@ -1,0 +1,19 @@
+[package]
+name = "ocr-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Compact JSON session and message persistence for ocr"
+
+[dependencies]
+chrono.workspace = true
+ocr-config = { path = "../ocr-config" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

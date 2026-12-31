@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+/bench-results/
+__pycache__/
+*.pyc
+
+# Local lifecycle/tool state from running agents in this repo
+.opencode/
