@@ -50,7 +50,7 @@ First public release. Author: **Cody Reichenbach**.
   and cached transcript rendering; multi-line prompt editor (Shift+Enter/Ctrl+J
   newlines, wrapping, cursor movement across lines, Home/End per line, bracketed
   paste, Ctrl+W word delete, Backspace compatible with Backspace/Ctrl+H/0x7f/0x08).
-  Also `auth`, `models`, `sessions`, `stats`, `agents`.
+  Bash cards start collapsed and expand/collapse on click; default step budget raised to 100 with an automatic tool-free wrap-up summary at the limit (no more Turn failed after 24 steps); bottom-left working animation is a wave of blue/dim squares with esc interrupt and no elapsed timer. Also `auth`, `models`, `sessions`, `stats`, `agents`.
 - **Rust-only tooling**: `cargo xtask build|check|bench-memory`; no Python or
   shell helper scripts. `AGENTS.md` records the rule for every AI contributor:
   Rust for build/debug tooling, C where comfortable, Gradle/Groovy for Java.

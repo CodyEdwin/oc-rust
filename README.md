@@ -159,6 +159,7 @@ ocr models --json --refresh
 | `PgUp` / `PgDn` | Scroll the conversation by one viewport |
 | `↑` / `↓` | Scroll the conversation by 3 lines (`Shift` = 10) |
 | Mouse wheel / scrollbar | Scroll anywhere with the wheel, or click the track / drag the scrollbar thumb on the right |
+| Bash tool cards | Collapsed by default to a one-line bash row; click to expand/collapse the command, exit badge and full output |
 | `↓ Jump to latest` | Click the blue pill above the composer while scrolled up to jump back to live output (`Ctrl+End` also works) |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the top / return to live follow at the bottom |
 | `Ctrl+B` | Toggle the optional session/memory sidebar (hidden by default) |
@@ -191,7 +192,7 @@ The TUI follows OpenCode's dark theme and layout from its source (`opencode` the
   OpenCode palette (teal additions `#4fd6be`, red removals `#c53b53`, blue
   keywords, orange numbers, teal strings, muted italic comments), and `▸ read`
   results keep dim line numbers with highlighted Rust/JS/Python/etc. source.
-- **OpenCode animations + real-time streaming**: braille spinner, animated thinking
+- **OpenCode animations + real-time streaming**: braille spinner, an animated wave of 10 blue/dim squares with esc interrupt at the bottom-left while working (no elapsed timer), animated thinking
   ellipsis, title shimmer while working, live token counter, and a slim scrollbar
   thumb that you can click/drag (plus wheel, ↑↓, PgUp/PgDn). Token bursts are
   coalesced into ≤60 fps frames while the static transcript is cached, so long

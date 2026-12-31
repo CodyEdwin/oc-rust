@@ -311,6 +311,10 @@ struct App {
     scrollbar_drag: Option<u16>,
     /// Clickable "↓ Jump to latest" rect shown above the composer while scrolled up.
     jump_button: Option<Rect>,
+    /// Bash tool call ids that the user expanded by clicking (collapsed by default like OpenCode).
+    expanded_shells: std::collections::BTreeSet<String>,
+    /// Visible bash header hitboxes from the last frame: (call_id, rect).
+    shell_hits: Vec<(String, Rect)>,
 }
 
 impl App {
@@ -352,6 +356,8 @@ impl App {
             scrollbar: None,
             scrollbar_drag: None,
             jump_button: None,
+            expanded_shells: std::collections::BTreeSet::new(),
+            shell_hits: Vec::new(),
             session,
         };
         app.items = build_items(&app.session, &app.session.messages);
@@ -690,6 +696,20 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((call_id, _)) = self.shell_hits.iter().find(|(_, rect)| {
+                    mouse.column >= rect.x
+                        && mouse.column < rect.x.saturating_add(rect.width)
+                        && mouse.row >= rect.y
+                        && mouse.row < rect.y.saturating_add(rect.height)
+                }) {
+                    let call_id = call_id.clone();
+                    if !self.expanded_shells.remove(&call_id) {
+                        self.expanded_shells.insert(call_id);
+                    }
+                    // Rebuild the cached transcript so the clicked card expands/collapses.
+                    self.items_version = self.items_version.wrapping_add(1);
+                    return;
+                }
                 if let Some(rect) = self.jump_button {
                     if mouse.column >= rect.x
                         && mouse.column < rect.x.saturating_add(rect.width)
@@ -1348,7 +1368,13 @@ impl App {
         if !cache_hit {
             let mut static_lines: Vec<Line<'static>> = Vec::new();
             for item in &self.items {
-                push_item_lines(&mut static_lines, item, inner_width, self.verbose);
+                push_item_lines(
+                    &mut static_lines,
+                    item,
+                    inner_width,
+                    self.verbose,
+                    &self.expanded_shells,
+                );
             }
             self.line_cache = Some((self.items_version, inner_width, self.verbose, static_lines));
         }
@@ -1358,7 +1384,14 @@ impl App {
             .map(|(_, _, _, cached)| cached.clone())
             .unwrap_or_default();
         if let Some(live) = &self.live {
-            push_live_lines(&mut lines, live, inner_width, self.spinner, self.verbose);
+            push_live_lines(
+                &mut lines,
+                live,
+                inner_width,
+                self.spinner,
+                self.verbose,
+                &self.expanded_shells,
+            );
         }
         let total = lines.len();
         let max_scroll = total.saturating_sub(inner_height);
@@ -1374,7 +1407,8 @@ impl App {
             self.follow = true;
         }
         self.scroll_below = max_scroll.saturating_sub(scroll);
-        let paragraph = Paragraph::new(Text::from(lines)).scroll((scroll.min(u16::MAX as usize) as u16, 0));
+        let paragraph =
+            Paragraph::new(Text::from(lines.clone())).scroll((scroll.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(paragraph, content);
 
         // Thin scrollbar on the right of the chat area when the conversation overflows. Geometry is
@@ -1414,6 +1448,59 @@ impl App {
             self.scrollbar = None;
             self.scrollbar_drag = None;
         }
+        // Hit-test bash headers: scan rendered lines in tool order and map visible headers to rows.
+        let mut shells: Vec<String> = Vec::new();
+        for item in &self.items {
+            if let Item::Assistant { tools, .. } = item {
+                shells.extend(
+                    tools
+                        .iter()
+                        .filter(|t| t.name == "bash")
+                        .map(|t| t.call_id.clone()),
+                );
+            }
+        }
+        if let Some(live) = &self.live {
+            shells.extend(
+                live.tools
+                    .iter()
+                    .filter(|t| t.name == "bash")
+                    .map(|t| t.call_id.clone()),
+            );
+        }
+        let mut shell_hits = Vec::new();
+        let mut cursor = 0usize;
+        for call_id in shells {
+            let arrow = if self.expanded_shells.contains(&call_id) {
+                "▾"
+            } else {
+                "▸"
+            };
+            let needle = format!("{arrow} ▶ bash");
+            if let Some(offset) = lines[cursor.min(lines.len())..].iter().position(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .starts_with(&needle)
+            }) {
+                let index = cursor + offset;
+                cursor = index + 1;
+                if index >= scroll && index < scroll + inner_height {
+                    let row = area.y + (index - scroll) as u16;
+                    shell_hits.push((
+                        call_id,
+                        Rect {
+                            x: content.x,
+                            y: row,
+                            width: content.width.max(1),
+                            height: 1,
+                        },
+                    ));
+                }
+            }
+        }
+        self.shell_hits = shell_hits;
     }
 
     /// Draw the clickable "↓ Jump to latest" pill at the bottom-right of the chat area while scrolled up.
@@ -1580,7 +1667,7 @@ impl App {
                 }
                 let intensity = (1.0 - distance / 3.2).clamp(0.0, 1.0);
                 spans.push(Span::styled(
-                    "●",
+                    "■",
                     Style::default().fg(lerp_rgb(MUTED_DIM, ACCENT, intensity)),
                 ));
             }
@@ -1756,7 +1843,13 @@ fn build_items(session: &Session, messages: &[Message]) -> Vec<Item> {
     items
 }
 
-fn push_item_lines(lines: &mut Vec<Line<'static>>, item: &Item, width: usize, verbose: bool) {
+fn push_item_lines(
+    lines: &mut Vec<Line<'static>>,
+    item: &Item,
+    width: usize,
+    verbose: bool,
+    expanded_shells: &std::collections::BTreeSet<String>,
+) {
     match item {
         Item::User(text) => {
             // OpenCode-style raised prompt box with a blue accent bar on the left.
@@ -1782,7 +1875,16 @@ fn push_item_lines(lines: &mut Vec<Line<'static>>, item: &Item, width: usize, ve
             reasoning,
             tools,
         } => {
-            push_assistant_lines(lines, text, reasoning, tools, width, None, verbose);
+            push_assistant_lines(
+                lines,
+                text,
+                reasoning,
+                tools,
+                width,
+                None,
+                verbose,
+                expanded_shells,
+            );
         }
         Item::System(text) => {
             let color = if text.starts_with("Turn failed")
@@ -1805,6 +1907,7 @@ fn push_item_lines(lines: &mut Vec<Line<'static>>, item: &Item, width: usize, ve
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_assistant_lines(
     lines: &mut Vec<Line<'static>>,
     text: &str,
@@ -1813,6 +1916,7 @@ fn push_assistant_lines(
     width: usize,
     spinner: Option<usize>,
     verbose: bool,
+    expanded_shells: &std::collections::BTreeSet<String>,
 ) {
     let mut first = true;
     if !reasoning.trim().is_empty() {
@@ -1849,7 +1953,15 @@ fn push_assistant_lines(
         }
     }
     for tool in tools {
-        push_tool_block(lines, tool, &mut first, width, verbose, spinner.unwrap_or(0));
+        push_tool_block(
+            lines,
+            tool,
+            &mut first,
+            width,
+            verbose,
+            spinner.unwrap_or(0),
+            expanded_shells,
+        );
     }
     if text.is_empty() && reasoning.is_empty() && tools.is_empty() {
         let frame = spinner.unwrap_or(0);
@@ -2241,11 +2353,20 @@ fn push_tool_block(
     width: usize,
     verbose: bool,
     spinner: usize,
+    expanded_shells: &std::collections::BTreeSet<String>,
 ) {
     match tool.name.as_str() {
         "edit" => push_edit_tool(lines, tool, first, width, verbose, spinner),
         "write" => push_write_tool(lines, tool, first, width, verbose, spinner),
-        "bash" => push_bash_tool(lines, tool, first, width, verbose, spinner),
+        "bash" => push_bash_tool(
+            lines,
+            tool,
+            first,
+            width,
+            verbose,
+            spinner,
+            expanded_shells.contains(&tool.call_id),
+        ),
         "read" => push_read_tool(lines, tool, first, width, verbose, spinner),
         _ => push_generic_tool(lines, tool, first, width, verbose, spinner),
     }
@@ -2645,11 +2766,31 @@ fn push_bash_tool(
     width: usize,
     verbose: bool,
     spinner: usize,
+    expanded: bool,
 ) {
     let command = arg_str(&tool.input, "command").unwrap_or("");
     let timeout = tool.input.get("timeout").and_then(Value::as_u64);
+    let icon = if expanded { "▾ ▶" } else { "▸ ▶" };
+    if !expanded {
+        // Collapsed like OpenCode: one clickable summary line; click to expand command + output.
+        let target = if command.is_empty() {
+            "(empty command)".to_string()
+        } else {
+            command.to_string()
+        };
+        push_tool_header(
+            lines,
+            first,
+            icon,
+            "bash",
+            &target,
+            Style::default().fg(TEXT),
+            width,
+        );
+        return;
+    }
     let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
-    push_tool_header(lines, first, "▶", "bash", &target, style_dim(), width);
+    push_tool_header(lines, first, icon, "bash", &target, style_dim(), width);
     // Show the full command on its own shell-prompt line with shell syntax colors.
     push_code_line(
         lines,
@@ -2779,6 +2920,7 @@ fn push_live_lines(
     width: usize,
     spinner: usize,
     verbose: bool,
+    expanded_shells: &std::collections::BTreeSet<String>,
 ) {
     push_assistant_lines(
         lines,
@@ -2788,6 +2930,7 @@ fn push_live_lines(
         width,
         Some(spinner),
         verbose,
+        expanded_shells,
     );
 }
 
@@ -2982,7 +3125,7 @@ mod tests {
         assert!(text.contains("read"), "{text}");
         // OpenCode-style working animation: dot wave + "esc interrupt" bottom-left, no elapsed timer.
         assert!(
-            text.contains("●●●●") && text.contains("esc interrupt"),
+            text.contains("■■■■") && text.contains("esc interrupt"),
             "working animation missing: {text}"
         );
         assert!(
@@ -3197,7 +3340,16 @@ mod tests {
             done: true,
         }];
         let mut verbose_lines = Vec::new();
-        push_assistant_lines(&mut verbose_lines, "final", &reasoning, &tools, 100, None, true);
+        push_assistant_lines(
+            &mut verbose_lines,
+            "final",
+            &reasoning,
+            &tools,
+            100,
+            None,
+            true,
+            &Default::default(),
+        );
         let verbose_text: String = verbose_lines
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
@@ -3221,7 +3373,16 @@ mod tests {
         );
 
         let mut compact_lines = Vec::new();
-        push_assistant_lines(&mut compact_lines, "final", &reasoning, &tools, 100, None, false);
+        push_assistant_lines(
+            &mut compact_lines,
+            "final",
+            &reasoning,
+            &tools,
+            100,
+            None,
+            false,
+            &Default::default(),
+        );
         let compact_text: String = compact_lines
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
@@ -3465,7 +3626,16 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "Applying the fix", "", &[edit], 100, None, true);
+        push_assistant_lines(
+            &mut lines,
+            "Applying the fix",
+            "",
+            &[edit],
+            100,
+            None,
+            true,
+            &Default::default(),
+        );
         let text = flatten(&lines);
         assert!(text.contains("✎ edit src/lib.rs  (-1 +1)"), "{text}");
         assert!(
@@ -3506,7 +3676,7 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[write], 100, None, true);
+        push_assistant_lines(&mut lines, "", "", &[write], 100, None, true, &Default::default());
         let text = flatten(&lines);
         assert!(text.contains("✎ write notes/a.txt  (2 lines)"), "{text}");
         assert!(
@@ -3523,7 +3693,10 @@ mod tests {
             "write preview should be green"
         );
 
-        // Bash: shell prompt, colored exit badge and output.
+        // Bash: expanded view (App defaults to collapsed; clicking toggles expansion).
+        let mut shell_open = std::collections::BTreeSet::new();
+        shell_open.insert("c3".to_string());
+        shell_open.insert("c4".to_string());
         let bash = ToolView {
             call_id: "c3".into(),
             name: "bash".into(),
@@ -3533,7 +3706,7 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[bash], 100, None, true);
+        push_assistant_lines(&mut lines, "", "", &[bash], 100, None, true, &shell_open);
         let text = flatten(&lines);
         assert!(text.contains("▶ bash"), "{text}");
         assert!(text.contains("$ cargo test --workspace"), "{text}");
@@ -3550,7 +3723,7 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[failing], 100, None, true);
+        push_assistant_lines(&mut lines, "", "", &[failing], 100, None, true, &shell_open);
         let text = flatten(&lines);
         assert!(text.contains("✗ exit 7") && text.contains("boom"), "{text}");
         assert_eq!(line_fg(&lines, "✗ exit 7"), Some(REMOVED));
@@ -3575,6 +3748,7 @@ mod tests {
             100,
             None,
             false,
+            &Default::default(),
         );
         let compact_text = flatten(&compact);
         assert!(compact_text.contains("more diff line(s)"), "{compact_text}");
@@ -3583,7 +3757,16 @@ mod tests {
             "compact mode should hide the tail: {compact_text}"
         );
         let mut verbose = Vec::new();
-        push_assistant_lines(&mut verbose, "", "", &[big_edit], 100, None, true);
+        push_assistant_lines(
+            &mut verbose,
+            "",
+            "",
+            &[big_edit],
+            100,
+            None,
+            true,
+            &Default::default(),
+        );
         let verbose_text = flatten(&verbose);
         assert!(
             verbose_text.contains("new line 29"),
@@ -3600,7 +3783,16 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[memory], 100, None, true);
+        push_assistant_lines(
+            &mut lines,
+            "",
+            "",
+            &[memory],
+            100,
+            None,
+            true,
+            &Default::default(),
+        );
         let text = flatten(&lines);
         assert!(
             text.contains("◆ memory remember · preference · Rust only"),
@@ -3617,7 +3809,7 @@ mod tests {
             done: true,
         };
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[grep], 100, None, true);
+        push_assistant_lines(&mut lines, "", "", &[grep], 100, None, true, &Default::default());
         let text = flatten(&lines);
         assert!(text.contains("⌕ grep /fn main/  in src  include=*.rs"), "{text}");
         assert!(text.contains("src/main.rs:1: fn main() {"), "{text}");
@@ -3925,5 +4117,72 @@ mod tests {
         // The composer shrinks back and the input remains left-aligned.
         let text = render_text(&mut app, 100, 24);
         assert!(text.contains("Ask anything…"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn bash_cards_start_collapsed_and_click_expands_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        let bash = ToolView {
+            call_id: "call_shell_1".into(),
+            name: "bash".into(),
+            input: json!({"command": "cargo test --workspace"}),
+            output: Some("exit_code: 0\nall 82 tests passed".into()),
+            is_error: false,
+            done: true,
+        };
+        app.items.push(Item::Assistant {
+            text: "Running checks".into(),
+            reasoning: String::new(),
+            tools: vec![bash],
+        });
+        app.items_version = app.items_version.wrapping_add(1);
+        let collapsed = render_text(&mut app, 110, 24);
+        assert!(
+            collapsed.contains("▸ ▶ bash cargo test --workspace"),
+            "collapsed shell header missing: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("all 82 tests passed"),
+            "collapsed shell must hide output: {collapsed}"
+        );
+        let hit = app
+            .shell_hits
+            .first()
+            .cloned()
+            .expect("bash header hitbox missing");
+        assert_eq!(hit.0, "call_shell_1");
+        // Clicking the shell header expands it to show the command, exit badge and output.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.1.x + 3,
+            row: hit.1.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let expanded = render_text(&mut app, 110, 24);
+        assert!(
+            expanded.contains("▾ ▶ bash"),
+            "expanded disclosure missing: {expanded}"
+        );
+        assert!(
+            expanded.contains("$ cargo test --workspace")
+                && expanded.contains("✓ exit 0")
+                && expanded.contains("all 82 tests passed"),
+            "expanded shell must show command/output: {expanded}"
+        );
+        let hit = app.shell_hits.first().cloned().unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.1.x + 3,
+            row: hit.1.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let recollapsed = render_text(&mut app, 110, 24);
+        assert!(
+            !recollapsed.contains("all 82 tests passed"),
+            "second click should collapse again: {recollapsed}"
+        );
     }
 }
