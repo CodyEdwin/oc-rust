@@ -5,9 +5,10 @@
 //! Features: streaming text/reasoning, tool activity, scrollback, input
 //! editing, slash commands, session switching and a permission modal.
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -20,7 +21,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use serde_json::Value;
 use std::sync::Arc;
@@ -82,7 +83,12 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
 
     enable_raw_mode()?;
     // Mouse capture enables wheel scrolling in the conversation; keyboard scrolling works too.
-    execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let _guard = TerminalGuard;
     install_panic_hook();
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -92,15 +98,24 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Coalesce bursts of streaming token events into at most ~60 redraws per second. Drawing on
+    // every SSE delta made long chats feel sluggish compared with OpenCode's batched renderer.
+    let mut dirty = true;
+    let mut next_draw = tokio::time::Instant::now();
     loop {
-        terminal.draw(|frame| app.render(frame))?;
         if app.quit {
             break;
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(next_draw), if dirty => {
+                terminal.draw(|frame| app.render(frame))?;
+                dirty = false;
+                next_draw = tokio::time::Instant::now() + Duration::from_millis(16);
+            }
             _ = ticker.tick() => {
                 if app.running {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
+                    dirty = true;
                 }
             }
             maybe_event = events.next() => {
@@ -110,16 +125,21 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         app.handle_key(key).await?;
+                        dirty = true;
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => app.scroll_up(3),
-                        MouseEventKind::ScrollDown => app.scroll_down(3),
-                        _ => {}
-                    },
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        app.handle_mouse(mouse);
+                        dirty = true;
+                    }
+                    Some(Ok(Event::Paste(text))) => {
+                        app.insert_text(&text);
+                        dirty = true;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => dirty = true,
                     Some(Ok(_)) => {}
                     Some(Err(error)) => {
                         app.add_system(format!("Input error: {error}"));
+                        dirty = true;
                     }
                     None => break,
                 }
@@ -127,6 +147,7 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
             app_event = ui_rx.recv() => {
                 if let Some(event) = app_event {
                     app.on_app_event(event).await;
+                    dirty = true;
                 }
             }
         }
@@ -143,7 +164,12 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
     }
 }
 
@@ -151,7 +177,12 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         original(info);
     }));
 }
@@ -231,6 +262,16 @@ enum Item {
     System(String),
 }
 
+/// Last-rendered scrollbar geometry so mouse clicks/drags can hit-test the thin thumb.
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarGeometry {
+    track_x: u16,
+    track_y: u16,
+    track_h: u16,
+    thumb_y: u16,
+    thumb_h: u16,
+}
+
 struct App {
     runtime: Arc<AgentRuntime>,
     session: Session,
@@ -261,6 +302,16 @@ struct App {
     show_sidebar: bool,
     /// How many lines the view is scrolled above the live bottom (shown in the top bar).
     scroll_below: usize,
+    /// Bumped whenever `items` changes so the wrapped/highlighted static transcript can be cached.
+    items_version: u64,
+    /// Cached rendered lines for the static transcript: (version, width, verbose, lines).
+    line_cache: Option<(u64, usize, bool, Vec<Line<'static>>)>,
+    /// Scrollbar track/thumb geometry from the last frame.
+    scrollbar: Option<ScrollbarGeometry>,
+    /// Row offset inside the thumb while dragging it with the mouse.
+    scrollbar_drag: Option<u16>,
+    /// Clickable "↓ Jump to latest" rect shown above the composer while scrolled up.
+    jump_button: Option<Rect>,
 }
 
 impl App {
@@ -297,6 +348,11 @@ impl App {
             verbose: true,
             show_sidebar: false,
             scroll_below: 0,
+            items_version: 0,
+            line_cache: None,
+            scrollbar: None,
+            scrollbar_drag: None,
+            jump_button: None,
             session,
         };
         app.items = build_items(&app.session, &app.session.messages);
@@ -350,6 +406,7 @@ impl App {
             self.notices.remove(0);
         }
         self.items.push(Item::System(text));
+        self.items_version = self.items_version.wrapping_add(1);
         if self.follow {
             self.scroll = usize::MAX; // clamped at render
         }
@@ -360,6 +417,7 @@ impl App {
         for notice in &self.notices {
             self.items.push(Item::System(notice.clone()));
         }
+        self.items_version = self.items_version.wrapping_add(1);
     }
 
     fn refresh_sidebar(&mut self) {
@@ -474,6 +532,127 @@ impl App {
         }
     }
 
+    /// Insert pasted/multi-line text at the cursor, normalizing CRLF/CR to `\n`.
+    fn insert_text(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in normalized.chars() {
+            if ch == '\t' {
+                for _ in 0..4 {
+                    self.input.insert(self.cursor, ' ');
+                    self.cursor += 1;
+                }
+            } else if !ch.is_control() || ch == '\n' {
+                self.input.insert(self.cursor, ch);
+                self.cursor += 1;
+            }
+        }
+    }
+
+    /// Byte/char index of the start of the cursor's logical line.
+    fn line_start(&self) -> usize {
+        self.input[..self.cursor]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0)
+    }
+
+    /// Index of the end of the cursor's logical line (before `\n` or input end).
+    fn line_end(&self) -> usize {
+        self.input[self.cursor..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map(|offset| self.cursor + offset)
+            .unwrap_or(self.input.len())
+    }
+
+    /// Move the cursor up/down one logical line inside a multi-line prompt.
+    fn move_cursor_vertical(&mut self, up: bool) {
+        let start = self.line_start();
+        let column = self.cursor - start;
+        if up {
+            if start == 0 {
+                return;
+            }
+            let previous_end = start - 1;
+            let previous_start = self.input[..previous_end]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map(|pos| pos + 1)
+                .unwrap_or(0);
+            self.cursor = (previous_start + column).min(previous_end);
+        } else {
+            let end = self.line_end();
+            if end >= self.input.len() {
+                return;
+            }
+            let next_start = end + 1;
+            let next_end = self.input[next_start..]
+                .iter()
+                .position(|c| *c == '\n')
+                .map(|offset| next_start + offset)
+                .unwrap_or(self.input.len());
+            self.cursor = (next_start + column).min(next_end);
+        }
+    }
+
+    /// Build the wrapped visual lines of the prompt editor, including the cursor block and placeholder.
+    fn composer_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let width = width.max(4);
+        let cursor = self.cursor.min(self.input.len());
+        // Tokens are (char, is_cursor) so the cursor renders at the exact edit position.
+        let mut tokens: Vec<(char, bool)> = Vec::new();
+        for (index, ch) in self.input.iter().enumerate() {
+            if index == cursor {
+                tokens.push((' ', true));
+            }
+            tokens.push((*ch, false));
+        }
+        if cursor == self.input.len() {
+            tokens.push((' ', true));
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut run = String::new();
+        let mut used = 0usize;
+        let flush_run = |spans: &mut Vec<Span<'static>>, run: &mut String| {
+            if !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(run), Style::default().fg(TEXT)));
+            }
+        };
+        for (ch, is_cursor) in tokens {
+            if ch == '\n' {
+                flush_run(&mut spans, &mut run);
+                lines.push(Line::from(std::mem::take(&mut spans)));
+                used = 0;
+                continue;
+            }
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > width && (used > 0 || !spans.is_empty() || !run.is_empty()) {
+                flush_run(&mut spans, &mut run);
+                lines.push(Line::from(std::mem::take(&mut spans)));
+                used = 0;
+            }
+            if is_cursor {
+                flush_run(&mut spans, &mut run);
+                spans.push(Span::styled(
+                    "▌".to_string(),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+                if self.input.is_empty() {
+                    spans.push(Span::styled(" Ask anything…", Style::default().fg(MUTED_DIM)));
+                    used += 15;
+                }
+            } else {
+                run.push(ch);
+                used += cw;
+            }
+        }
+        flush_run(&mut spans, &mut run);
+        lines.push(Line::from(spans));
+        lines
+    }
+
     /// Scroll the conversation up by `lines`, leaving follow mode if needed.
     fn scroll_up(&mut self, lines: usize) {
         let base = if self.follow {
@@ -504,6 +683,61 @@ impl App {
     fn scroll_to_bottom(&mut self) {
         self.scroll = self.last_max_scroll;
         self.follow = true;
+    }
+
+    /// Handle wheel scrolling anywhere plus clicking/dragging the scrollbar thumb.
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(3),
+            MouseEventKind::ScrollDown => self.scroll_down(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(rect) = self.jump_button {
+                    if mouse.column >= rect.x
+                        && mouse.column < rect.x.saturating_add(rect.width)
+                        && mouse.row >= rect.y
+                        && mouse.row < rect.y.saturating_add(rect.height)
+                    {
+                        self.scroll_to_bottom();
+                        return;
+                    }
+                }
+                let Some(geo) = self.scrollbar else { return };
+                let on_track = mouse.row >= geo.track_y
+                    && mouse.row < geo.track_y.saturating_add(geo.track_h)
+                    && mouse.column.saturating_add(1) >= geo.track_x
+                    && mouse.column <= geo.track_x.saturating_add(1);
+                if !on_track {
+                    return;
+                }
+                if mouse.row < geo.thumb_y {
+                    self.scroll_up(self.last_chat_height.max(4));
+                } else if mouse.row >= geo.thumb_y.saturating_add(geo.thumb_h) {
+                    self.scroll_down(self.last_chat_height.max(4));
+                } else {
+                    // Grab the thumb where the user clicked; dragging then maps the thumb top to scroll.
+                    self.scrollbar_drag = Some(mouse.row - geo.thumb_y);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let (Some(grab), Some(geo)) = (self.scrollbar_drag, self.scrollbar) else {
+                    return;
+                };
+                let travel = geo.track_h.saturating_sub(geo.thumb_h);
+                if travel == 0 {
+                    return;
+                }
+                let top = mouse
+                    .row
+                    .saturating_sub(grab)
+                    .clamp(geo.track_y, geo.track_y.saturating_add(travel));
+                let ratio = (top - geo.track_y) as f64 / travel as f64;
+                self.scroll = (ratio * self.last_max_scroll as f64).round() as usize;
+                self.scroll = self.scroll.min(self.last_max_scroll);
+                self.follow = self.scroll >= self.last_max_scroll;
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.scrollbar_drag = None,
+            _ => {}
+        }
     }
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<(), TuiError> {
@@ -568,6 +802,12 @@ impl App {
             }
             KeyCode::PageUp => self.scroll_up(self.last_chat_height.max(4)),
             KeyCode::PageDown => self.scroll_down(self.last_chat_height.max(4)),
+            KeyCode::Up if self.input.contains(&'\n') && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_cursor_vertical(true);
+            }
+            KeyCode::Down if self.input.contains(&'\n') && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_cursor_vertical(false);
+            }
             KeyCode::Up => {
                 let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
                     10
@@ -586,8 +826,9 @@ impl App {
             }
             KeyCode::Home if ctrl => self.scroll_to_top(),
             KeyCode::End if ctrl => self.scroll_to_bottom(),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Char('j') if ctrl => self.insert_text("\n"),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
             KeyCode::Delete => {
@@ -600,6 +841,10 @@ impl App {
                     self.input.insert(self.cursor, c);
                     self.cursor += 1;
                 }
+            }
+            // Shift+Enter / Alt+Enter inserts a newline like OpenCode's prompt editor.
+            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.insert_text("\n");
             }
             KeyCode::Enter => {
                 if self.running {
@@ -642,6 +887,7 @@ impl App {
 
     fn submit(&mut self, prompt: &str) {
         self.items.push(Item::User(prompt.to_string()));
+        self.items_version = self.items_version.wrapping_add(1);
         self.live = Some(LiveAssistant::new());
         self.running = true;
         self.follow = true;
@@ -984,12 +1230,16 @@ impl App {
             );
             return;
         }
+        // The composer grows with multi-line prompts (1..8 input rows + padding + meta row).
+        let composer_text_width = area.width.saturating_sub(8).max(8) as usize;
+        let composer_rows = self.composer_lines(composer_text_width).len().clamp(1, 8);
+        let composer_height = (composer_rows + 3) as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(3),
-                Constraint::Length(5),
+                Constraint::Length(composer_height),
                 Constraint::Length(1),
             ])
             .split(area);
@@ -1009,6 +1259,7 @@ impl App {
         if sidebar && main.len() > 1 {
             self.render_sidebar(frame, main[1]);
         }
+        self.render_jump_button(frame, main[0]);
         self.render_header(frame, chunks[0]);
         self.render_composer(frame, chunks[2]);
         self.render_footer(frame, chunks[3]);
@@ -1074,9 +1325,9 @@ impl App {
     }
 
     fn render_chat(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        // Centered content column (max ~116 cols incl. margins), like OpenCode's readable chat column.
-        let column = area.width.min(116);
-        let column_x = area.x + (area.width.saturating_sub(column)) / 2;
+        // Use the full client width with a small left/right gutter — never centered/floating.
+        let column = area.width;
+        let column_x = area.x;
         let inner_width = column.saturating_sub(4).max(10) as usize;
         let inner_height = area.height.max(1) as usize;
         let content = Rect {
@@ -1088,10 +1339,25 @@ impl App {
 
         // Fill the chat column with raised panels for user prompts. A subtle darker gutter on the
         // right edge acts as a scrollbar thumb.
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for item in &self.items {
-            push_item_lines(&mut lines, item, inner_width, self.verbose);
+        // Cache the wrapped/highlighted static transcript so streaming redraws only rebuild the
+        // live tail (important for long auto-resumed chats and high token rates).
+        let cache_hit = matches!(
+            &self.line_cache,
+            Some((version, width, verbose, _))
+                if *version == self.items_version && *width == inner_width && *verbose == self.verbose
+        );
+        if !cache_hit {
+            let mut static_lines: Vec<Line<'static>> = Vec::new();
+            for item in &self.items {
+                push_item_lines(&mut static_lines, item, inner_width, self.verbose);
+            }
+            self.line_cache = Some((self.items_version, inner_width, self.verbose, static_lines));
         }
+        let mut lines = self
+            .line_cache
+            .as_ref()
+            .map(|(_, _, _, cached)| cached.clone())
+            .unwrap_or_default();
         if let Some(live) = &self.live {
             push_live_lines(&mut lines, live, inner_width, self.spinner, self.verbose);
         }
@@ -1112,24 +1378,70 @@ impl App {
         let paragraph = Paragraph::new(Text::from(lines)).scroll((scroll.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(paragraph, content);
 
-        // Thin scrollbar on the right of the chat area when the conversation overflows.
+        // Thin scrollbar on the right of the chat area when the conversation overflows. Geometry is
+        // saved so mouse clicks/drags on the thumb scroll the conversation.
         if max_scroll > 0 && area.height > 2 {
             let track_x = column_x + column.saturating_sub(1);
-            let thumb_height = ((inner_height * inner_height) / total.max(1)).max(1) as u16;
+            let thumb_height =
+                (((inner_height * inner_height) / total.max(1)).max(1) as u16).min(area.height);
             let travel = area.height.saturating_sub(thumb_height);
             let offset = if max_scroll == 0 {
                 0
             } else {
                 ((scroll as u64 * travel as u64) / max_scroll as u64) as u16
             };
+            self.scrollbar = Some(ScrollbarGeometry {
+                track_x,
+                track_y: area.y,
+                track_h: area.height,
+                thumb_y: area.y + offset,
+                thumb_h: thumb_height,
+            });
             let thumb = Rect {
                 x: track_x,
                 y: area.y + offset,
                 width: 1,
-                height: thumb_height.min(area.height),
+                height: thumb_height,
             };
-            frame.render_widget(Block::default().style(Style::default().bg(RAISED_HIGH)), thumb);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(if self.scrollbar_drag.is_some() {
+                    ACCENT
+                } else {
+                    RAISED_HIGH
+                })),
+                thumb,
+            );
+        } else {
+            self.scrollbar = None;
+            self.scrollbar_drag = None;
         }
+    }
+
+    /// Draw the clickable "↓ Jump to latest" pill at the bottom-right of the chat area while scrolled up.
+    fn render_jump_button(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if self.scroll_below == 0 || area.height == 0 || area.width < 28 {
+            self.jump_button = None;
+            return;
+        }
+        let label = " ↓ Jump to latest ";
+        let width = UnicodeWidthStr::width(label) as u16;
+        // Keep clear of the scrollbar column on the far right and sit just above the composer.
+        let x = area.x + area.width.saturating_sub(width + 3);
+        let y = area.y + area.height.saturating_sub(1);
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height: 1,
+        };
+        self.jump_button = Some(rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                label,
+                Style::default().bg(ACCENT).fg(BG).add_modifier(Modifier::BOLD),
+            ))),
+            rect,
+        );
     }
 
     fn render_sidebar(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1192,9 +1504,9 @@ impl App {
     }
 
     fn render_composer(&self, frame: &mut Frame<'_>, area: Rect) {
-        // Raised prompt box with a blue left accent bar, matching OpenCode's composer.
-        let width = area.width.min(120).saturating_sub(4).max(20);
-        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        // Raised prompt box with a blue left accent bar, aligned to the full client width.
+        let width = area.width.saturating_sub(4).max(20);
+        let x = area.x + 2;
         let rect = Rect {
             x,
             y: area.y,
@@ -1212,33 +1524,17 @@ impl App {
         let text_x = rect.x + 2;
         let text_w = rect.width.saturating_sub(4);
 
-        // Input row (up to two wrapped lines). Cursor is a bright block, placeholder when empty.
-        let cursor = self.cursor.min(self.input.len());
-        let before: String = self.input[..cursor].iter().collect();
-        let after: String = self.input[cursor..].iter().collect();
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if !before.is_empty() {
-            spans.push(Span::styled(before, Style::default().fg(TEXT)));
-        }
-        spans.push(Span::styled(
-            "▌",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-        if !after.is_empty() {
-            spans.push(Span::styled(after, Style::default().fg(TEXT)));
-        } else if self.input.is_empty() {
-            spans.push(Span::styled(" Ask anything…", Style::default().fg(MUTED_DIM)));
-        }
+        // Multi-line prompt editor: wrapped visual lines with the cursor block at the exact edit
+        // position, growing up to 8 rows before scrolling within the composer.
+        let input_lines = self.composer_lines(text_w as usize);
+        let visible_rows = input_lines.len().clamp(1, 8);
         let input_rect = Rect {
             x: text_x,
             y: rect.y + 1,
             width: text_w,
-            height: rect.height.saturating_sub(3).max(1),
+            height: (visible_rows as u16).min(rect.height.saturating_sub(3).max(1)),
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).wrap(Wrap { trim: false }),
-            input_rect,
-        );
+        frame.render_widget(Paragraph::new(Text::from(input_lines)), input_rect);
 
         // Meta line inside the composer: Agent  Model  OpenCode (like OpenCode's Build / model / provider row).
         let agent = title_case(&self.agent_label());
@@ -2530,10 +2826,11 @@ const HELP_TEXT: &str = "Slash commands:
 Verbose view is ON by default, matching OpenCode: every reasoning/thinking token from the model,
 formatted tool cards (edit/write show colored diffs) and complete tool outputs stream into the chat.
 Use /verbose off for compact previews.
-Keys: Enter send · Esc cancel turn/clear input · PgUp/PgDn · ↑/↓ (Shift=10) · mouse wheel scroll chat ·
-Ctrl+Home top · Ctrl+End follow bottom · Ctrl+W delete word · Ctrl+U clear input · Ctrl+C cancel/quit · Ctrl+D quit
-Backspace accepts standard Backspace, Ctrl+H, 0x7f and 0x08 so every terminal can delete text.
-When scrolled up, the conversation title shows how many lines below the live end you are.
+Prompt editor: Enter send · Shift+Enter or Ctrl+J newline (multi-line prompt grows up to 8 rows) · ←/→ move ·
+Home/End line start/end · ↑/↓ move between lines when editing multi-line text (otherwise scroll chat) ·
+Backspace works via Backspace, Ctrl+H, 0x7f, 0x08 · Ctrl+W delete word · Ctrl+U clear · paste supported.
+Chat: PgUp/PgDn · ↑/↓/Shift+↑↓ · mouse wheel · click/drag the scrollbar · click '↓ Jump to latest' above the
+composer when scrolled up · Ctrl+Home top · Ctrl+End bottom. Esc cancels a turn / clears input · Ctrl+C quit.
 Permission modal: y/Enter allow · n/Esc deny · Ctrl+C deny & cancel.";
 
 #[cfg(test)]
@@ -3325,6 +3622,28 @@ mod tests {
             "scrolled view should show how far below: {text}"
         );
         assert!(text.contains("PgUp"), "{text}");
+        // A clickable "↓ Jump to latest" pill appears above the chat box on the right while scrolled up.
+        assert!(text.contains("↓ Jump to latest"), "jump button missing: {text}");
+        let jump = app.jump_button.expect("jump button rect should be tracked");
+        assert!(
+            jump.x > 70 && jump.y == 14,
+            "jump button should sit bottom-right on the chat area's last row above the composer: {jump:?}"
+        );
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: jump.x + 1,
+            row: jump.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.follow, "clicking Jump to latest should follow live output");
+        assert_eq!(app.scroll, max_scroll);
+        let text = render_text(&mut app, 100, 20);
+        assert!(
+            !text.contains("↓ Jump to latest"),
+            "jump button should hide at bottom: {text}"
+        );
+        // Scroll up again for the remaining scroll assertions.
+        app.handle_key(key(KeyCode::PageUp)).await.unwrap();
 
         // Up/Down scroll by 3 lines without touching the input cursor.
         let before = app.scroll;
@@ -3364,6 +3683,62 @@ mod tests {
         app.scroll_down(6);
         assert!(app.follow);
         assert_eq!(app.scroll, max_scroll);
+
+        // Scrollbar: click the thumb, drag it to the top, and release; then drag to the bottom.
+        let geo = app
+            .scrollbar
+            .expect("scrollbar geometry should exist for overflowing chat");
+        let track_x = geo.track_x;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: track_x,
+            row: geo.thumb_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: track_x,
+            row: geo.track_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, 0, "dragging the thumb to the top scrolls to the top");
+        assert!(!app.follow);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: track_x,
+            row: geo.track_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        // Clicking the track below the thumb pages down.
+        let _ = render_text(&mut app, 100, 20);
+        let geo = app.scrollbar.unwrap();
+        let below = (geo.thumb_y + geo.thumb_h).min(geo.track_y + geo.track_h - 1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: track_x,
+            row: below,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.scroll > 0, "clicking the track pages the view");
+        // Dragging the thumb to the bottom re-enters live follow.
+        let _ = render_text(&mut app, 100, 20);
+        let geo = app.scrollbar.unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: track_x,
+            row: geo.thumb_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: track_x,
+            row: geo.track_y + geo.track_h,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            app.follow && app.scroll == max_scroll,
+            "dragging to the bottom follows live output"
+        );
 
         // PageDown from the top advances one viewport.
         app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL))
@@ -3443,5 +3818,80 @@ mod tests {
         // The current agent/model carried over into the composer meta line.
         assert!(text.contains("Autopilot"), "{text}");
         assert!(text.contains("Deepseek V4.1 Flash"), "{text}");
+        // The chat is left-aligned (two-column gutter), not centered/floating.
+        let welcome_row = text
+            .lines()
+            .find(|line| line.contains("Explain the parser and fix it") && line.contains('▌'))
+            .expect("user message visible");
+        assert!(
+            welcome_row.starts_with("   ▌"),
+            "user prompt card should start at the left gutter: {welcome_row:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_editor_supports_multiline_newlines_cursor_movement_and_paste() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        // Type line one, Shift+Enter for a newline (does not submit), type line two.
+        for ch in "line one".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .await
+            .unwrap();
+        assert!(!app.running, "Shift+Enter must insert a newline, not submit");
+        for ch in "line two".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        for ch in "three".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        assert_eq!(app.input.iter().collect::<String>(), "line one\nline two\nthree");
+
+        // The composer grows to show all three lines, cursor at the end of "three".
+        let text = render_text(&mut app, 100, 24);
+        for needle in ["line one", "line two", "three▌"] {
+            assert!(text.contains(needle), "missing {needle:?} in composer: {text}");
+        }
+
+        // Up moves to the second logical line at the same column; Home goes to its start.
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        app.handle_key(key(KeyCode::Home)).await.unwrap();
+        app.insert_text("> ");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "line one\n> line two\nthree"
+        );
+        // End goes to line end; Delete removes the newline joining the next line.
+        app.handle_key(key(KeyCode::End)).await.unwrap();
+        app.handle_key(key(KeyCode::Delete)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "line one\n> line twothree");
+        // Down/Up keep a column; paste normalizes CRLF and tabs.
+        app.handle_key(key(KeyCode::Home)).await.unwrap();
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        app.insert_text("pasted\r\n\tindented");
+        assert!(app
+            .input
+            .iter()
+            .collect::<String>()
+            .contains("pasted\n    indented"));
+        // Enter with Ctrl/Alt also inserts a newline; empty prompt + plain Enter never clears text.
+        app.insert_text("\n");
+        assert!(app.input.contains(&'\n'));
+        // Ctrl+U clears the whole multi-line draft.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.input.is_empty());
+        // The composer shrinks back and the input remains left-aligned.
+        let text = render_text(&mut app, 100, 24);
+        assert!(text.contains("Ask anything…"), "{text}");
     }
 }

@@ -154,9 +154,12 @@ ocr models --json --refresh
 | --- | --- |
 | `Enter` | Send the prompt (or run a slash command) |
 | `Esc` | Cancel a running turn; clear input when idle |
+| `Enter` / `Shift+Enter` | Send / insert a newline (`Ctrl+J` also inserts a newline); multi-line prompts grow up to 8 rows |
+| `←` / `→` / `Home` / `End` | Move the cursor inside the prompt; `Up`/`Down` move between lines of a multi-line prompt (otherwise scroll chat) |
 | `PgUp` / `PgDn` | Scroll the conversation by one viewport |
 | `↑` / `↓` | Scroll the conversation by 3 lines (`Shift` = 10) |
-| Mouse wheel | Scroll the conversation (3 lines per notch) |
+| Mouse wheel / scrollbar | Scroll anywhere with the wheel, or click the track / drag the scrollbar thumb on the right |
+| `↓ Jump to latest` | Click the blue pill above the composer while scrolled up to jump back to live output (`Ctrl+End` also works) |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the top / return to live follow at the bottom |
 | `Ctrl+B` | Toggle the optional session/memory sidebar (hidden by default) |
 | `Ctrl+W` | Delete the word before the cursor |
@@ -177,9 +180,10 @@ The TUI follows OpenCode's dark theme and layout from its source (`opencode` the
 - **Top bar**: blue `OC` badge, session title, live token count and short session
   id. While a turn is running a blue **title shimmer sweeps across the title**;
   when scrolled back it also shows `↑ N lines below`.
-- **Clean canvas**: near-black background, centered readable conversation column
-  (max ~116 columns), no heavy chat box. User prompts sit in **raised charcoal
-  cards with a blue left accent bar**, exactly like OpenCode's prompt blocks.
+- **Clean left-aligned canvas**: near-black background, chat fills the full client
+  width from a 2-column left gutter (never centered/floating), no heavy chat box.
+  User prompts sit in **raised charcoal cards with a blue left accent bar**, exactly
+  like OpenCode's prompt blocks.
 - **Composer**: raised charcoal prompt box with a blue left border, bright block
   cursor, `Ask anything…` placeholder, and an OpenCode-style meta row:
   `Autopilot  Deepseek V4.1 Flash  OpenCode`.
@@ -187,9 +191,13 @@ The TUI follows OpenCode's dark theme and layout from its source (`opencode` the
   OpenCode palette (teal additions `#4fd6be`, red removals `#c53b53`, blue
   keywords, orange numbers, teal strings, muted italic comments), and `▸ read`
   results keep dim line numbers with highlighted Rust/JS/Python/etc. source.
-- **OpenCode animations**: braille spinner, animated thinking ellipsis, title
-  shimmer while working, live token counter, and a slim scrollbar thumb that moves
-  as you scroll.
+- **OpenCode animations + real-time streaming**: braille spinner, animated thinking
+  ellipsis, title shimmer while working, live token counter, and a slim scrollbar
+  thumb that you can click/drag (plus wheel, ↑↓, PgUp/PgDn). Token bursts are
+  coalesced into ≤60 fps frames while the static transcript is cached, so long
+  auto-resumed chats stream smoothly in real time. While scrolled up, a blue
+  **`↓ Jump to latest`** pill sits at the bottom-right of the chat area above the
+  composer; click it (or `Ctrl+End`) to return to live output.
 - **Sidebar** (hidden by default to match the clean canvas; `Ctrl+B` toggles):
   session summary, project memory and recent sessions on a raised charcoal panel.
 

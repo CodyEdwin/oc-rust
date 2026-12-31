@@ -44,7 +44,13 @@ First public release. Author: **Cody Reichenbach**.
   ↑↓ / PgUp/PgDn / Ctrl+Home+End scrolling with a `↑ N lines below` indicator.
   Opening `ocr` / `ocr tui` in a directory automatically loads that directory's
   latest session with the entire chat history immediately (`--new` starts fresh,
-  `--session ID` picks one). Also `auth`, `models`, `sessions`, `stats`, `agents`.
+  `--session ID` picks one). Full-width left-aligned canvas and composer; clickable/
+  draggable scrollbar thumb; blue `↓ Jump to latest` pill at the bottom-right above
+  the composer while scrolled up; real-time streaming via 60 fps frame coalescing
+  and cached transcript rendering; multi-line prompt editor (Shift+Enter/Ctrl+J
+  newlines, wrapping, cursor movement across lines, Home/End per line, bracketed
+  paste, Ctrl+W word delete, Backspace compatible with Backspace/Ctrl+H/0x7f/0x08).
+  Also `auth`, `models`, `sessions`, `stats`, `agents`.
 - **Rust-only tooling**: `cargo xtask build|check|bench-memory`; no Python or
   shell helper scripts. `AGENTS.md` records the rule for every AI contributor:
   Rust for build/debug tooling, C where comfortable, Gradle/Groovy for Java.
