@@ -1428,10 +1428,25 @@ fn style_err() -> Style {
     Style::default().fg(Color::Red)
 }
 
+/// Split diff input into logical lines without turning one trailing newline into a blank line.
+fn diff_input_lines(text: &str) -> Vec<&str> {
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    if trimmed.is_empty() {
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            // A bare "\n" represents one empty line, which is a real change when added/removed.
+            vec![""]
+        }
+    } else {
+        trimmed.split('\n').collect()
+    }
+}
+
 /// Compute a compact line diff using LCS (bounded for huge inputs).
 fn diff_lines(old: &str, new: &str) -> Vec<(char, String)> {
-    let a: Vec<&str> = old.split('\n').collect();
-    let b: Vec<&str> = new.split('\n').collect();
+    let a = diff_input_lines(old);
+    let b = diff_input_lines(new);
     // Very large replacements fall back to "all removed, all added" to bound CPU/memory.
     if a.len().saturating_mul(b.len()) > 250_000 {
         let mut out: Vec<(char, String)> = a.iter().map(|line| ('-', (*line).to_string())).collect();
@@ -1827,11 +1842,8 @@ fn push_write_tool(
 ) {
     let path = arg_str(&tool.input, "path").unwrap_or("?");
     let content = arg_str(&tool.input, "content").unwrap_or("");
-    let content_lines: Vec<&str> = if content.is_empty() {
-        Vec::new()
-    } else {
-        content.split('\n').collect()
-    };
+    // `lines()` ignores the conventional trailing newline, so "a\nb\n" is two lines, not three.
+    let content_lines: Vec<&str> = content.lines().collect();
     let header_target = format!(
         "{path}  ({} line{})",
         content_lines.len(),
@@ -2544,6 +2556,14 @@ mod tests {
             ]
         );
         assert_eq!(diff_lines("same", "same"), vec![(' ', "same".to_string())]);
+        // A trailing newline is a line terminator, not an extra blank line.
+        assert_eq!(diff_lines("same\n", "same\n"), vec![(' ', "same".to_string())]);
+        assert_eq!(
+            diff_lines("old\n", "new\n"),
+            vec![('-', "old".to_string()), ('+', "new".to_string())]
+        );
+        // Deleting all text adds nothing (no phantom "+ " line).
+        assert_eq!(diff_lines("gone\n", ""), vec![('-', "gone".to_string())]);
         let big_old = "old\n".repeat(600);
         let big_new = "new\n".repeat(600);
         let fallback = diff_lines(&big_old, &big_new);
@@ -2601,8 +2621,8 @@ mod tests {
         let write = ToolView {
             call_id: "c2".into(),
             name: "write".into(),
-            input: json!({"path": "notes/a.txt", "content": "line one\nline two"}),
-            output: Some("Created notes/a.txt (17 bytes, 2 lines)".into()),
+            input: json!({"path": "notes/a.txt", "content": "line one\nline two\n"}),
+            output: Some("Created notes/a.txt (18 bytes, 2 lines)".into()),
             is_error: false,
             done: true,
         };
@@ -2613,6 +2633,10 @@ mod tests {
         assert!(
             text.contains("+ line one") && text.contains("+ line two"),
             "{text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim_end() == "+"),
+            "trailing newline must not add a phantom '+ ' blank line: {text:?}"
         );
         assert_eq!(
             line_fg(&lines, "+ line two"),
