@@ -31,6 +31,10 @@ All notable changes to `ocr` are documented here. The format follows
   `shift+tab`, leader chords), the command palette and agent/model/session/theme
   picker dialogs, a configurable shell for the `bash` tool (`shell` config key or
   `OCR_SHELL`, e.g. `rsh`), and humanized read-tool pagination notes.
+- `issue` tool (available to every agent) plus `ocr issues
+  list|show|report|update|resolve|reopen`: agents report problems they hit with
+  upstream OpenCode itself into a durable `<data>/issues.json` tracker (deduped
+  reports, statuses, notes, `--all`/`--json`).
 
 ## [0.1.0] — 2026-12-31
 

@@ -26,6 +26,7 @@ pub const ALL_TOOLS: &[&str] = &[
     "todowrite",
     "webfetch",
     "lifecycle",
+    "issue",
 ];
 
 /// Read-only tools shared by planning and review agents.
@@ -63,8 +64,10 @@ pub struct AgentDef {
 impl AgentDef {
     /// Whether this agent may call `tool`.
     pub fn allows_tool(&self, tool: &str) -> bool {
-        // Memory is mandatory for every agent, including read-only and custom agents.
-        if tool == "memory" {
+        // Memory and issue reporting are mandatory for every agent, including
+        // read-only and custom agents: any agent can discover an upstream
+        // OpenCode problem and must be able to record it.
+        if tool == "memory" || tool == "issue" {
             return true;
         }
         match &self.tools {

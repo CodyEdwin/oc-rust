@@ -195,7 +195,7 @@ impl AgentRuntime {
         let memory = Arc::new(Mutex::new(MemoryStore::open(&workspace, &paths)?));
         let provider = ProviderClient::new(http.clone(), auth, config.clone(), paths.clone());
         let session_store = SessionStore::new(&paths);
-        let tools = ToolRegistry::builtin(memory.clone());
+        let tools = ToolRegistry::builtin(memory.clone(), &paths);
         let agents = load_agents(&workspace, &paths, &config);
         Ok(Self {
             workspace,

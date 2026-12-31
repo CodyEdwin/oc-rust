@@ -7,12 +7,16 @@
 
 pub mod bash;
 pub mod filesystem;
+pub mod issue_tool;
+pub mod issues;
 pub mod lifecycle_tool;
 pub mod memory_tool;
 pub mod webfetch;
 
 pub use bash::BashTool;
 pub use filesystem::{EditTool, GlobTool, GrepTool, ListTool, ReadTool, TodoWriteTool, WriteTool};
+pub use issue_tool::IssueTool;
+pub use issues::{Issue, IssueError, IssueKind, IssueStatus, IssueStore};
 pub use lifecycle_tool::LifecycleTool;
 pub use memory_tool::MemoryTool;
 pub use webfetch::WebFetchTool;
@@ -147,7 +151,7 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     /// Build the full built-in toolset. Memory and lifecycle stores are shared with the runtime.
-    pub fn builtin(memory: Arc<Mutex<MemoryStore>>) -> Self {
+    pub fn builtin(memory: Arc<Mutex<MemoryStore>>, paths: &ocr_config::Paths) -> Self {
         let tools: Vec<Box<dyn Tool>> = vec![
             Box::new(MemoryTool::new(memory)),
             Box::new(LifecycleTool),
@@ -160,6 +164,7 @@ impl ToolRegistry {
             Box::new(ListTool),
             Box::new(TodoWriteTool),
             Box::new(WebFetchTool),
+            Box::new(IssueTool::new(paths.clone())),
         ];
         Self { tools }
     }

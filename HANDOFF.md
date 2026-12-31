@@ -42,8 +42,8 @@ ocr sessions list
 ```
 
 The built-in **autopilot** agent is the default: it auto-approves asks (explicit `deny`
-still wins), has the full toolset (`memory`, `lifecycle`, `read`, `write`, `edit`, `bash`,
-`glob`, `grep`, `list`, `todowrite`, `webfetch`), and must use `memory`. It follows the
+still wins), has the full toolset (`memory`, `lifecycle`, `issue`, `read`, `write`,
+`edit`, `bash`, `glob`, `grep`, `list`, `todowrite`, `webfetch`), and must use `memory`. It follows the
 lifecycle tool workflow when working on goals. The agent prompt and `AGENTS.md` require
 calling memory recall/remember; pinned memories below are also auto-injected on every call.
 
@@ -68,7 +68,9 @@ calling memory recall/remember; pinned memories below are also auto-injected on 
    double `Ctrl+C` (or `Ctrl+D`/`/exit`) on an empty, idle prompt exits. Never reintroduce
    `None => break` or `?` on `terminal.draw()`. Panics log to `<data>/logs/tui-crash.log`.
 8. **Check `~/ocr_issues.md`** at the start of a session: other AI sessions drop problems
-   they hit with `ocr` there (most recent first). Fix or track them.
+   they hit with `ocr` there (most recent first). Fix or track them. Agents can also
+   report upstream OpenCode problems with the `issue` tool (`ocr issues list|show|report`),
+   which keeps a durable `<data>/issues.json` tracker.
 
 ## Verification (run fresh before claiming done)
 
@@ -94,10 +96,10 @@ Workspace crates (all commented, Rust 2021, author Cody Reichenbach):
 | `ocr-provider` | Live Go catalog (`/inference/go/v1/models`) with cache/fallback; OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini generateContent streaming; SSE decoder; retries; stable `x-opencode-session` headers; direct providers openai/anthropic/google/openrouter + custom config. |
 | `ocr-memory` | Per-project SQLite (`memories`, `meta`, `events`); 10 actions; lifecycle sync; bounded `<context key="ocr-memory">` digest. |
 | `ocr-lifecycle` | Durable `.ocr/lifecycle` run state machine: Plan → Build → Verify → Debug → Review → Release → Operate → Done; gates; evidence/findings/decisions. |
-| `ocr-tools` | memory, lifecycle, read, write, edit, bash (timeout/cap), glob, grep, list, todowrite, webfetch; workspace containment incl. symlink escapes; allow/ask/deny + patterns; auto-approve override. |
+| `ocr-tools` | memory, lifecycle, issue, read, write, edit, bash (timeout/cap), glob, grep, list, todowrite, webfetch; workspace containment incl. symlink escapes; allow/ask/deny + patterns; auto-approve override. |
 | `ocr-agent` | Prompt assembly (user_name, mandatory memory rules, digest, instructions), transcript fitting, streaming multi-step loop, permissions/approvals, session persistence, step-limit wrap-up. |
 | `ocr-tui` | OpenCode-styled ratatui TUI (details below). |
-| `ocr-cli` | `ocr` binary: `run`, `tui`, `auth`, `models`, `sessions`, `stats`, `agents`. |
+| `ocr-cli` | `ocr` binary: `run`, `tui`, `auth`, `models`, `sessions`, `stats`, `agents`, `issues`. |
 | `xtask` | Rust-only build/check/benchmark (`build`, `check`, `bench-memory`). |
 
 ### Behavior decisions already made (do not regress)

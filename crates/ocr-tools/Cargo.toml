@@ -10,6 +10,7 @@ description = "Filesystem, shell, search and web tools with permissions for ocr"
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 globset.workspace = true
 ignore.workspace = true
 ocr-config = { path = "../ocr-config" }

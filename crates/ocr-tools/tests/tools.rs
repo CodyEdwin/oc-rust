@@ -35,7 +35,7 @@ impl Harness {
         };
         let workspace = fs::canonicalize(&workspace).unwrap();
         let memory = Arc::new(Mutex::new(MemoryStore::open(&workspace, &paths).unwrap()));
-        let registry = ToolRegistry::builtin(memory.clone());
+        let registry = ToolRegistry::builtin(memory.clone(), &paths);
         Self {
             _temp: temp,
             workspace,
@@ -581,4 +581,75 @@ async fn webfetch_fetches_and_strips_html() {
         .execute("webfetch", json!({"url": format!("http://{addr}/")}), &ctx_deny)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn issue_tool_reports_lists_updates_and_persists_across_sessions() {
+    let h = Harness::new();
+    let permissions = PermissionConfig::with_defaults();
+    let auto = AutoApprover;
+    let ctx = h.ctx(&permissions, true, &auto);
+
+    // Report an upstream OpenCode problem.
+    let out = h
+        .registry
+        .execute(
+            "issue",
+            json!({
+                "action": "report",
+                "title": "TUI closes when the event stream ends",
+                "detail": "Upstream app.tsx exits on None from the event stream.",
+                "kind": "bug",
+                "reference": "packages/tui/src/app.tsx"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("oc_0001"), "{out}");
+    assert!(out.contains("TUI closes when the event stream ends"), "{out}");
+
+    // Re-reporting the same title dedupes instead of spamming the log.
+    let dup = h
+        .registry
+        .execute(
+            "issue",
+            json!({"action": "report", "title": "TUI closes when the event stream ends"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(dup.contains("oc_0001"), "{dup}");
+
+    // List shows the open issue.
+    let list = h
+        .registry
+        .execute("issue", json!({"action": "list"}), &ctx)
+        .await
+        .unwrap();
+    assert!(list.contains("oc_0001"), "{list}");
+
+    // Resolve then reopen.
+    let resolved = h
+        .registry
+        .execute(
+            "issue",
+            json!({"action": "resolve", "id": "oc_0001", "note": "fixed in 582f8f7"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(resolved.contains("resolved"), "{resolved}");
+    let reopened = h
+        .registry
+        .execute("issue", json!({"action": "reopen", "id": "oc_0001"}), &ctx)
+        .await
+        .unwrap();
+    assert!(reopened.contains("open"), "{reopened}");
+
+    // The store persisted to <data_dir>/issues.json (harness Paths point at temp).
+    let persisted = h.workspace.parent().unwrap().join("home/data/issues.json");
+    assert!(persisted.is_file(), "issues.json not written at {persisted:?}");
+    let body = fs::read_to_string(&persisted).unwrap();
+    assert!(body.contains("oc_0001"), "{body}");
 }

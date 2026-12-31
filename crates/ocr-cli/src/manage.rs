@@ -1,6 +1,6 @@
 //! `auth`, `models`, `sessions`, `stats` and `agents` command implementations.
 
-use crate::{AuthCommand, SessionsCommand, Setup};
+use crate::{AuthCommand, IssuesArgs, IssuesCommand, SessionsCommand, Setup};
 use anyhow::{bail, Context, Result};
 use ocr_auth::{start_device_login, wait_for_device_login, Credential};
 use ocr_config::load_agents;
@@ -439,4 +439,88 @@ pub fn agents(setup: &Setup) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run `ocr issues` to list, inspect, add, resolve or reopen tracked issues.
+pub fn issues(args: IssuesArgs, setup: &Setup) -> Result<()> {
+    let mut store = ocr_tools::IssueStore::open(&setup.paths)?;
+    match args.command {
+        None | Some(IssuesCommand::List) => {
+            let listed = if args.all {
+                store.list(None)
+            } else {
+                store.active()
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&listed)?);
+                return Ok(());
+            }
+            if listed.is_empty() {
+                println!("No tracked OpenCode issues.");
+                return Ok(());
+            }
+            println!("{}", store.render(&listed));
+            Ok(())
+        }
+        Some(IssuesCommand::Show { id }) => {
+            let Some(issue) = store.show(&id) else {
+                return Err(anyhow::anyhow!(
+                    "no issue `{id}` (run `ocr issues list` to see tracked ids)"
+                ));
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&issue)?);
+                return Ok(());
+            }
+            println!("{}", store.render(std::slice::from_ref(&issue)));
+            Ok(())
+        }
+        Some(IssuesCommand::Report {
+            title,
+            detail,
+            kind,
+            reference,
+        }) => {
+            let kind = ocr_tools::IssueKind::parse(&kind)
+                .ok_or_else(|| anyhow::anyhow!("unknown kind `{kind}` (bug, ux, api or docs)"))?;
+            let title = title.join(" ");
+            let workspace = setup.workspace.display().to_string();
+            let outcome = store.report(&title, &detail, kind, &reference, &workspace, None)?;
+            if outcome.duplicate {
+                println!(
+                    "Already tracked as {}.\n\n{}",
+                    outcome.issue.id,
+                    store.render(std::slice::from_ref(&outcome.issue))
+                );
+            } else {
+                println!(
+                    "Tracked as {}.\n\n{}",
+                    outcome.issue.id,
+                    store.render(std::slice::from_ref(&outcome.issue))
+                );
+            }
+            Ok(())
+        }
+        Some(IssuesCommand::Update { id, status, note }) => {
+            let status = match status {
+                Some(value) => Some(ocr_tools::IssueStatus::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!("unknown status `{value}` (open, triaged, resolved, closed)")
+                })?),
+                None => None,
+            };
+            let issue = store.update(&id, status, note.as_deref())?;
+            println!("{}", store.render(std::slice::from_ref(&issue)));
+            Ok(())
+        }
+        Some(IssuesCommand::Resolve { id, note }) => {
+            let issue = store.update(&id, Some(ocr_tools::IssueStatus::Resolved), note.as_deref())?;
+            println!("Resolved.\n\n{}", store.render(std::slice::from_ref(&issue)));
+            Ok(())
+        }
+        Some(IssuesCommand::Reopen { id }) => {
+            let issue = store.update(&id, Some(ocr_tools::IssueStatus::Open), None)?;
+            println!("Reopened.\n\n{}", store.render(std::slice::from_ref(&issue)));
+            Ok(())
+        }
+    }
 }

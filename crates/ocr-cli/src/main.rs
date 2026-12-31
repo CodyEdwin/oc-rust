@@ -46,6 +46,70 @@ enum Command {
     Stats(StatsArgs),
     /// List built-in and project agents.
     Agents,
+    /// List, inspect and update tracked upstream OpenCode issues.
+    Issues(IssuesArgs),
+}
+
+/// Arguments for `ocr issues`.
+#[derive(Debug, Args)]
+struct IssuesArgs {
+    #[command(subcommand)]
+    command: Option<IssuesCommand>,
+    /// Show issues in every state (default: open and triaged).
+    #[arg(long, global = true)]
+    all: bool,
+    /// Emit JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum IssuesCommand {
+    /// List tracked issues (default when no subcommand is given).
+    List,
+    /// Show one issue in full.
+    Show {
+        /// Issue id, e.g. oc_0001.
+        id: String,
+    },
+    /// Add a new issue report.
+    Report {
+        /// Short issue title.
+        title: Vec<String>,
+        /// What happened, what was expected, how to reproduce.
+        #[arg(long, default_value = "")]
+        detail: String,
+        /// Problem kind: bug, ux, api or docs.
+        #[arg(long, default_value = "bug")]
+        kind: String,
+        /// Optional upstream reference (file, URL, function or docs page).
+        #[arg(long, default_value = "")]
+        reference: String,
+    },
+    /// Update an issue: change status and/or append a note.
+    Update {
+        /// Issue id.
+        id: String,
+        /// New status: open, triaged, resolved or closed.
+        #[arg(long)]
+        status: Option<String>,
+        /// Note to append.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Mark an issue resolved.
+    Resolve {
+        /// Issue id.
+        id: String,
+        /// Optional resolution note.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Reopen a resolved or closed issue.
+    Reopen {
+        /// Issue id.
+        id: String,
+    },
 }
 
 /// Arguments for `ocr run`.
@@ -313,6 +377,10 @@ async fn execute(cli: Cli) -> Result<()> {
         Command::Agents => {
             let setup = Setup::load()?;
             manage::agents(&setup)
+        }
+        Command::Issues(args) => {
+            let setup = Setup::load()?;
+            manage::issues(args, &setup)
         }
     }
 }
