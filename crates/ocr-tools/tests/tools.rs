@@ -59,6 +59,7 @@ impl Harness {
             auto_approve,
             approver,
             http: &self.http,
+            shell: "sh",
         }
     }
 }
@@ -366,6 +367,44 @@ async fn bash_reports_exit_codes_stderr_and_timeouts() {
         .unwrap();
     assert!(out.contains("output truncated"), "large output was not truncated");
     assert!(out.chars().count() < 31_000);
+}
+
+#[tokio::test]
+async fn bash_tool_uses_the_configured_shell_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new();
+    let permissions = PermissionConfig::with_defaults();
+    let auto = AutoApprover;
+    // A stand-in shell that records its argv and exits 3, so the test proves the
+    // bash tool spawned *this* executable with `-c <command>` rather than `sh`.
+    let fake = h.workspace.join("fake-rsh");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf 'FAKE-SHELL %s|%s\\n' \"$1\" \"$2\"\nexit 3\n",
+    )
+    .unwrap();
+    let mut mode = std::fs::metadata(&fake).unwrap().permissions();
+    mode.set_mode(0o755);
+    std::fs::set_permissions(&fake, mode).unwrap();
+
+    let ctx = ToolContext {
+        workspace: &h.workspace,
+        session_id: "ses_tools",
+        memory: &h.memory,
+        permissions: &permissions,
+        auto_approve: true,
+        approver: &auto,
+        http: &h.http,
+        shell: fake.to_str().unwrap(),
+    };
+    let out = h
+        .registry
+        .execute("bash", json!({"command": "echo hi"}), &ctx)
+        .await
+        .unwrap();
+    assert!(out.starts_with("exit_code: 3"), "{out}");
+    assert!(out.contains("FAKE-SHELL -c|echo hi"), "{out}");
 }
 
 #[tokio::test]

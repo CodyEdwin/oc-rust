@@ -4,6 +4,34 @@ All notable changes to `ocr` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **TUI no longer closes on its own.** `run_tui` used to exit silently when
+  crossterm's event stream ended (`None`) and propagate any terminal write error;
+  draw errors are now logged and retried, a finished input stream keeps the
+  session alive with a notice, and `SIGHUP`/`SIGTERM`/`SIGINT`/`SIGQUIT`/`SIGPIPE`
+  are ignored while the TUI runs. Exiting requires a deliberate double `Ctrl+C`
+  (or `Ctrl+D`/`/exit`) on an empty, idle prompt; a panic writes
+  `<data>/logs/tui-crash.log`.
+- **TUI memory and CPU hog.** The chat view cloned the whole rendered transcript
+  twice per frame (`line_cache.clone()` + `lines.clone()` into `Text`); it now
+  clones only the visible window. Idle peak RSS stays ~8 MiB and a 645-message
+  4 MB session peaks at ~17 MiB instead of growing to 45–90 MiB with a spinning
+  core.
+- **Mid-turn steering**: pressing Enter while a turn streams now sends the text
+  into the running turn (`AgentRuntime::steer`), drained at the next step
+  boundary as a user message, instead of requiring `Esc` first.
+
+### Added
+
+- Prompt history on `Up`/`Down`, a `/` command completion popup, bundled OpenCode
+  themes (`theme.rs`), configurable `keybinds` (palette `ctrl+p`, agent cycle
+  `shift+tab`, leader chords), the command palette and agent/model/session/theme
+  picker dialogs, a configurable shell for the `bash` tool (`shell` config key or
+  `OCR_SHELL`, e.g. `rsh`), and humanized read-tool pagination notes.
+
 ## [0.1.0] — 2026-12-31
 
 First public release. Author: **Cody Reichenbach**.

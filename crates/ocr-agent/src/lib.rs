@@ -96,6 +96,11 @@ pub enum AgentEvent {
     },
     /// Token usage for the step just completed.
     Usage(TokenTotals),
+    /// A steering prompt submitted mid-turn became a user message.
+    UserSteered {
+        /// Persisted user message id.
+        message_id: String,
+    },
     /// One model/tool step was persisted.
     StepFinished {
         /// 1-based step number.
@@ -161,6 +166,11 @@ pub struct AgentRuntime {
     tools: ToolRegistry,
     agents: Vec<AgentDef>,
     http: reqwest::Client,
+    /// Steering prompts submitted mid-turn (OpenCode `delivery: "steer"`).
+    /// The TUI pushes here while a turn is streaming; the runtime drains it at
+    /// the next step boundary and appends the text as a user message so the
+    /// model sees it without the turn being cancelled.
+    steering: Arc<Mutex<Vec<String>>>,
 }
 
 impl AgentRuntime {
@@ -197,6 +207,7 @@ impl AgentRuntime {
             tools,
             agents,
             http,
+            steering: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -240,6 +251,25 @@ impl AgentRuntime {
     /// Shared per-project memory store.
     pub fn memory(&self) -> Arc<Mutex<MemoryStore>> {
         self.memory.clone()
+    }
+
+    /// Queue a steering prompt for the in-flight turn (OpenCode `delivery: "steer"`).
+    ///
+    /// The runtime drains the queue at the next model-step boundary and appends the
+    /// text as a user message, so the assistant sees it during the same turn instead
+    /// of waiting for the turn to finish. No-op when no turn is running (the caller
+    /// submits normally in that case).
+    pub async fn steer(&self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.steering.lock().await.push(trimmed.to_string());
+    }
+
+    /// Take everything queued for steering and clear the queue.
+    pub async fn take_steering(&self) -> Vec<String> {
+        std::mem::take(&mut *self.steering.lock().await)
     }
 
     /// Shared HTTP client.
@@ -333,6 +363,8 @@ impl AgentRuntime {
         }
         let instructions = discover_instructions(&self.workspace, &self.paths, &self.config);
         let auto_approve = options.auto_approve.unwrap_or(agent.auto_approve);
+        // Shell for the `bash` tool: `OCR_SHELL`, then config `shell`, then `sh`.
+        let shell = self.config.shell_executable();
         let tool_specs = self.tools.specs(|name| agent.allows_tool(name));
         // Like OpenCode, `steps` is unlimited by default and only set by agent config or --max-steps.
         let max_steps = options
@@ -344,6 +376,15 @@ impl AgentRuntime {
         let mut total_tool_calls = 0usize;
 
         for step in 0..max_steps {
+            // Drain any steering prompts submitted while the previous step was streaming.
+            // They become user messages in the same turn, so the model sees them at this
+            // step boundary exactly like OpenCode's `delivery: "steer"` inbox.
+            for steer in self.take_steering().await {
+                let message = Message::user(steer);
+                let message_id = message.id.clone();
+                self.session_store.append_message(session, message)?;
+                let _ = events.send(AgentEvent::UserSteered { message_id });
+            }
             // Rebuild the digest every step so lifecycle/memory tool calls are reflected immediately.
             let digest = {
                 let mut memory = self.memory.lock().await;
@@ -513,6 +554,7 @@ impl AgentRuntime {
                 auto_approve,
                 approver: approver.as_ref(),
                 http: &self.http,
+                shell: &shell,
             };
             for call in calls {
                 total_tool_calls += 1;

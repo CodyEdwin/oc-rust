@@ -147,6 +147,7 @@ pub async fn execute(args: RunArgs, setup: Setup) -> Result<()> {
                 }
             }
             AgentEvent::StepFinished { .. } | AgentEvent::Usage(_) => {}
+            AgentEvent::UserSteered { .. } => {}
             AgentEvent::TurnFinished { .. } => {}
             AgentEvent::Error(_) => {}
         }

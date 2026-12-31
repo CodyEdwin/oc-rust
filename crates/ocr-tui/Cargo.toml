@@ -13,6 +13,7 @@ async-trait.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
+libc.workspace = true
 ocr-agent = { path = "../ocr-agent" }
 ocr-auth = { path = "../ocr-auth" }
 ocr-config = { path = "../ocr-config" }

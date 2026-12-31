@@ -688,3 +688,95 @@ async fn missing_go_login_surfaces_actionable_error_before_any_model_call() {
     // Give any background server task a moment; no panic expected.
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
+
+/// Mid-turn steering: a prompt submitted while a turn is streaming must reach the
+/// model at the next step boundary inside the same turn, not cancel or wait for it.
+#[tokio::test]
+async fn mid_turn_steering_appends_user_message_at_step_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First step: call a tool so a step boundary exists.
+                    sse(&[&tool_call_chunk("call_1", "list", r#"{"path":"."}"#)])
+                } else {
+                    // Later steps see the steered user message and finish.
+                    sse(&[&text_chunk("Steered content received.")])
+                }
+            }
+            _ => (404, "text/plain".into(), "not found".into()),
+        }
+    }))
+    .await;
+
+    let (temp, rt) = runtime(&server, "general").await;
+    let mut session = rt.create_session("", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    // Queue a steering prompt before the first step boundary (the mock runs step 0,
+    // which executes a tool, then step 1 drains the steering queue into the transcript).
+    rt.steer("please also check the parser").await;
+
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "initial request",
+            RunOptions {
+                agent: "general".into(),
+                max_steps: Some(4),
+                ..Default::default()
+            },
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+
+    // The steering prompt became a real user message persisted in the same session.
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let user_texts: Vec<String> = loaded
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.text())
+        .collect();
+    assert!(
+        user_texts
+            .iter()
+            .any(|t| t.contains("please also check the parser")),
+        "steering must be persisted as a user message: {user_texts:?}"
+    );
+    assert!(
+        outcome.text.contains("Steered content received"),
+        "the same turn must continue after steering: {}",
+        outcome.text
+    );
+
+    // The follow-up model call must include the steered message in its transcript.
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert!(requests.len() >= 2, "expected at least two model steps");
+    let last = &requests[requests.len() - 1].body;
+    let messages = last["messages"].as_array().unwrap();
+    let seen = messages.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .map(|c| c.contains("please also check the parser"))
+                .unwrap_or(false)
+    });
+    assert!(seen, "steered message must be in the next model call: {last}");
+    drop(temp);
+}

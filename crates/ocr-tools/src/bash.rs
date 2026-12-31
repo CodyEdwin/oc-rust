@@ -21,7 +21,7 @@ impl Tool for BashTool {
         "bash"
     }
     fn description(&self) -> &'static str {
-        "Run a shell command in the workspace with `sh -c`. Returns the exit code and combined stdout/stderr. Commands are killed after timeout seconds (default 120, max 600)."
+        "Run a shell command in the workspace with `<shell> -c` (default `sh -c`, configurable via `shell` or OCR_SHELL). Returns the exit code and combined stdout/stderr. Commands are killed after timeout seconds (default 120, max 600)."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -48,7 +48,7 @@ impl Tool for BashTool {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS);
-        let child = Command::new("sh")
+        let child = Command::new(ctx.shell)
             .arg("-c")
             .arg(command)
             .current_dir(ctx.workspace)

@@ -129,8 +129,13 @@ pub struct Config {
     pub instructions: Vec<String>,
     /// Optional theme name (TUI falls back to a built-in palette).
     pub theme: Option<String>,
+    /// TUI keybinding overrides keyed by command id (OpenCode's `keybinds` object).
+    pub keybinds: BTreeMap<String, String>,
     /// Accepted for OpenCode config compatibility.
     pub share: Option<String>,
+    /// Shell used by the `bash` tool and interactive shells (OpenCode's `shell`).
+    /// An executable path or name; `None` keeps `sh -c`. `OCR_SHELL` overrides it.
+    pub shell: Option<String>,
     /// Accepted for OpenCode config compatibility.
     pub autoupdate: Option<bool>,
     /// Unknown keys from newer OpenCode configs, preserved untouched.
@@ -149,7 +154,9 @@ impl Default for Config {
             permission: PermissionConfig::with_defaults(),
             instructions: Vec::new(),
             theme: None,
+            keybinds: BTreeMap::new(),
             share: None,
+            shell: None,
             autoupdate: None,
             extra: BTreeMap::new(),
         }
@@ -196,6 +203,25 @@ impl Config {
         } else {
             self.user_name.trim().to_string()
         }
+    }
+
+    /// Shell command prefix for the `bash` tool and child shells.
+    ///
+    /// Resolution order: `OCR_SHELL`, then config `shell`, then the `sh` default.
+    /// The returned value is the executable name or path to spawn with `-c`.
+    pub fn shell_executable(&self) -> String {
+        if let Ok(value) = std::env::var("OCR_SHELL") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        self.shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sh")
+            .to_string()
     }
 }
 
@@ -359,6 +385,38 @@ mod tests {
         assert_eq!(
             cfg.permission.action("write", "x"),
             crate::permission::PermissionAction::Ask
+        );
+    }
+
+    #[test]
+    fn parses_keybind_overrides_from_opencode_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config_dir = root.join("home/config");
+        let project = root.join("project");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("opencode.json"),
+            r#"{"keybinds":{"command_list":"ctrl+k","agent.list":"<leader>g"}}"#,
+        )
+        .unwrap();
+        let paths = Paths {
+            root: root.join("home"),
+            config_dir,
+            data_dir: root.join("home/data"),
+            cache_dir: root.join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        let cfg = load_config(&project, &paths).unwrap();
+        assert_eq!(
+            cfg.keybinds.get("command_list").map(String::as_str),
+            Some("ctrl+k")
+        );
+        assert_eq!(
+            cfg.keybinds.get("agent.list").map(String::as_str),
+            Some("<leader>g")
         );
     }
 }

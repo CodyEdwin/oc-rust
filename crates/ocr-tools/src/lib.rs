@@ -108,6 +108,8 @@ pub struct ToolContext<'a> {
     pub approver: &'a dyn Approver,
     /// Shared HTTP client for `webfetch`.
     pub http: &'a reqwest::Client,
+    /// Shell executable the `bash` tool spawns with `-c` (`sh` when unset).
+    pub shell: &'a str,
 }
 
 impl ToolContext<'_> {

@@ -1190,6 +1190,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "futures-util",
+ "libc",
  "ocr-agent",
  "ocr-auth",
  "ocr-config",

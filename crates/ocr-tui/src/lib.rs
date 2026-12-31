@@ -26,9 +26,14 @@ use ratatui::{Frame, Terminal};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use theme::pal;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub mod dialog;
+pub mod keybinds;
+pub mod theme;
 
 /// Options for launching the TUI.
 #[derive(Clone, Debug)]
@@ -53,18 +58,10 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const SIDEBAR_WIDTH: u16 = 34;
 const MAX_NOTICES: usize = 12;
 
-// OpenCode-inspired dark palette (from upstream's opencode theme: near-black canvas,
-// raised charcoal surfaces, blue accent, teal additions and red removals).
-const BG: Color = Color::Rgb(15, 15, 15);
-const RAISED: Color = Color::Rgb(30, 30, 30);
-const RAISED_HIGH: Color = Color::Rgb(42, 42, 42);
-const TEXT: Color = Color::Rgb(238, 238, 238);
-const MUTED: Color = Color::Rgb(154, 154, 154);
-const MUTED_DIM: Color = Color::Rgb(122, 122, 130);
-const ACCENT: Color = Color::Rgb(96, 165, 250);
-const WARN: Color = Color::Rgb(245, 167, 66);
-const ADDED: Color = Color::Rgb(79, 214, 190);
-const REMOVED: Color = Color::Rgb(197, 59, 83);
+// Palette colors come from the active bundled theme (`theme.rs`); the default is
+// OpenCode's near-black canvas with a blue accent, teal additions and red removals.
+// Every render helper reads the palette through `pal()` so `/theme` and the theme
+// picker restyle the whole UI live.
 
 /// Run the interactive UI until the user quits.
 pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOptions) -> Result<(), TuiError> {
@@ -90,6 +87,7 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
         EnableBracketedPaste
     )?;
     let _guard = TerminalGuard;
+    install_signal_hardening();
     install_panic_hook();
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
@@ -109,7 +107,18 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
         }
         tokio::select! {
             _ = tokio::time::sleep_until(next_draw), if dirty => {
-                terminal.draw(|frame| app.render(frame))?;
+                // A transient terminal write failure (resized pty, full disk, EINTR)
+                // must not silently close a long session: log it and keep running.
+                match terminal.draw(|frame| app.render(frame)) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        app.add_system(format!("Redraw failed: {error}"));
+                        dirty = true;
+                        next_draw = tokio::time::Instant::now() + Duration::from_millis(200);
+                        continue;
+                    }
+                }
                 dirty = false;
                 next_draw = tokio::time::Instant::now() + Duration::from_millis(16);
             }
@@ -119,7 +128,7 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                     dirty = true;
                 }
             }
-            maybe_event = events.next() => {
+            maybe_event = events.next(), if !app.input_stream_ended => {
                 match maybe_event {
                     // Handle key repeat as well as press so holding Backspace/arrows repeats smoothly.
                     Some(Ok(Event::Key(key)))
@@ -142,7 +151,16 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                         app.add_system(format!("Input error: {error}"));
                         dirty = true;
                     }
-                    None => break,
+                    None => {
+                        // A finished event stream (pty closed, terminal detached, reader
+                        // thread ended) must never close a live session silently. Record it
+                        // and keep the UI alive so the transcript can still be read and saved.
+                        app.add_system(
+                            "Terminal input stream ended (terminal detached?) — press Ctrl+C twice or /exit to quit.",
+                        );
+                        app.input_stream_ended = true;
+                        dirty = true;
+                    }
                 }
             }
             app_event = ui_rx.recv() => {
@@ -174,6 +192,38 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Make the interactive UI resistant to being closed by accident.
+///
+/// OpenCode/ocr sessions are long-lived and expensive; losing one to a stray
+/// terminal hangup or signal is unacceptable, so:
+/// - `SIGHUP` (terminal/pty closed) and `SIGTERM` are ignored while the TUI
+///   runs: the session stays alive and the user exits deliberately.
+/// - `SIGINT` is ignored at the OS level so `Ctrl+C` reaches the event loop as
+///   a key event (raw mode already disables `ISIG`; this also covers shells
+///   that deliver `SIGINT` to the process group) and only quits after the
+///   deliberate double-press confirmation.
+///
+/// # Safety
+/// `signal(2)` with `SIG_IGN` is async-signal-safe and installed before any
+/// background work can observe it.
+fn install_signal_hardening() {
+    #[cfg(unix)]
+    unsafe {
+        // SIGKILL cannot be caught; every other terminal-generated or polite signal
+        // that would end the process is ignored so only a deliberate exit (Ctrl+C
+        // twice or /exit) can close a session.
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        // The CLI restores SIGPIPE to SIG_DFL for clean piped output; in the TUI a
+        // closed pty would then kill the whole session mid-turn with no trace.
+        // Ignoring it turns the write into an EPIPE error the draw loop can log
+        // and retry instead of an instant silent death.
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -184,8 +234,47 @@ fn install_panic_hook() {
             DisableMouseCapture,
             DisableBracketedPaste
         );
+        // Release builds use `panic = "abort"`, so a panic would otherwise close the
+        // TUI with no trace once the screen is restored. Keep a small diagnostic file.
+        write_crash_log(format_args!(
+            "panic at {info}\n{location}",
+            info = info,
+            location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into())
+        ));
         original(info);
     }));
+}
+
+/// Append one timestamped line to the TUI crash log under the ocr data directory.
+///
+/// Best effort only: a failure to write diagnostics must never mask the original
+/// error, and the file stays small (rotated once past 64 KiB). The path honours
+/// `OCR_HOME` through `Paths::discover()` so tests and the benchmark never touch
+/// the real user directory.
+pub(crate) fn write_crash_log(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+
+    let paths = ocr_config::Paths::discover();
+    let dir = paths.data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("tui-crash.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 64 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(
+            file,
+            "[{}] ocr {} pid {}: {message}",
+            chrono::Utc::now().to_rfc3339(),
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+    }
 }
 
 /// Events delivered to the UI loop from worker tasks and approvers.
@@ -315,6 +404,34 @@ struct App {
     expanded_shells: std::collections::BTreeSet<String>,
     /// Visible bash header hitboxes from the last frame: (call_id, rect).
     shell_hits: Vec<(String, Rect)>,
+    /// Modal dialog stack; the last entry has keyboard focus.
+    dialogs: Vec<dialog::Dialog>,
+    /// Key binding table resolved from `keybinds` config with OpenCode defaults.
+    keybinds: keybinds::Keybinds,
+    /// Pending chord sequence (for `<leader>`-style two-key bindings).
+    pending_keys: Vec<keybinds::Chord>,
+    /// Submitted prompts for Up/Down recall, oldest first, scoped to this session.
+    history: Vec<String>,
+    /// Index while walking history (`None` = editing the live draft).
+    history_pos: Option<usize>,
+    /// Draft preserved while history is being browsed.
+    history_draft: Vec<char>,
+    /// Prompts submitted while a turn was running, sent when it finishes.
+    queued: std::collections::VecDeque<String>,
+    /// Selected row of the `/` autocomplete popup.
+    completion: usize,
+    /// Filtered cache of the catalog for the model picker; loaded lazily.
+    catalog_models: Vec<ocr_provider::Model>,
+    /// True once the catalog has been requested in this process.
+    catalog_loaded: bool,
+    /// True between the first Ctrl+C and the confirming second press. Ctrl+C with
+    /// text in the prompt clears it or cancels the turn; only a second press on an
+    /// empty, idle prompt quits, matching OpenCode's deliberate exit.
+    confirm_exit: bool,
+    /// Set once crossterm's event stream ends (terminal detached). The loop then
+    /// stops polling the finished stream and relies on the ticker, so the session
+    /// stays readable and never busy-spins.
+    input_stream_ended: bool,
 }
 
 impl App {
@@ -358,8 +475,21 @@ impl App {
             jump_button: None,
             expanded_shells: std::collections::BTreeSet::new(),
             shell_hits: Vec::new(),
+            dialogs: Vec::new(),
+            keybinds: keybinds::Keybinds::default(),
+            pending_keys: Vec::new(),
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: Vec::new(),
+            queued: std::collections::VecDeque::new(),
+            completion: 0,
+            catalog_models: Vec::new(),
+            catalog_loaded: false,
+            confirm_exit: false,
+            input_stream_ended: false,
             session,
         };
+        app.keybinds = keybinds::Keybinds::from_config(&app.runtime.config().keybinds);
         app.items = build_items(&app.session, &app.session.messages);
         if let Some(name) = app.session.meta.agent.clone() {
             if app.options.agent.trim().is_empty() {
@@ -505,6 +635,8 @@ impl App {
         self.running = false;
         self.live = None;
         self.turn_usage = None;
+        // Esc cancels the turn and any prompts queued behind it.
+        self.queued.clear();
         if was_running {
             // Reload persisted steps (the user prompt and any completed tool steps).
             if let Ok(session) = self.runtime.session_store().load(&self.session.meta.id) {
@@ -622,7 +754,7 @@ impl App {
         let mut used = 0usize;
         let flush_run = |spans: &mut Vec<Span<'static>>, run: &mut String| {
             if !run.is_empty() {
-                spans.push(Span::styled(std::mem::take(run), Style::default().fg(TEXT)));
+                spans.push(Span::styled(std::mem::take(run), Style::default().fg(pal().text)));
             }
         };
         for (ch, is_cursor) in tokens {
@@ -642,10 +774,13 @@ impl App {
                 flush_run(&mut spans, &mut run);
                 spans.push(Span::styled(
                     "▌".to_string(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(pal().accent).add_modifier(Modifier::BOLD),
                 ));
                 if self.input.is_empty() {
-                    spans.push(Span::styled(" Ask anything…", Style::default().fg(MUTED_DIM)));
+                    spans.push(Span::styled(
+                        " Ask anything…",
+                        Style::default().fg(pal().muted_dim),
+                    ));
                     used += 15;
                 }
             } else {
@@ -759,7 +894,467 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Dialog stack, command palette and pickers
+    // ---------------------------------------------------------------------
+
+    /// Actions a dialog can request once the user picks a row.
+    fn open_dialog(&mut self, kind: dialog::DialogKind) {
+        let dialog = match kind {
+            dialog::DialogKind::CommandPalette => dialog::Dialog::new(
+                kind,
+                dialog::command_items(|id| self.keybinds.spec(id).map(str::to_string)),
+            ),
+            dialog::DialogKind::AgentPicker => {
+                let current = self.agent_label();
+                let items = self
+                    .runtime
+                    .agents()
+                    .iter()
+                    .map(|agent| dialog::DialogItem {
+                        id: agent.name.clone(),
+                        title: agent.name.clone(),
+                        description: agent.description.clone(),
+                        group: if agent.builtin { "Built-in" } else { "Project" }.to_string(),
+                        current: agent.name == current,
+                        shortcut: if agent.name == current {
+                            "current".into()
+                        } else {
+                            String::new()
+                        },
+                    })
+                    .collect();
+                dialog::Dialog::new(kind, items)
+            }
+            dialog::DialogKind::ModelPicker => {
+                let current = self.model_label();
+                let mut items = Vec::new();
+                let mut seen_providers: Vec<String> = Vec::new();
+                for model in self.catalog_models.iter().chain(self.static_model_list().iter()) {
+                    if seen_providers.contains(&model.provider) {
+                        continue;
+                    }
+                    seen_providers.push(model.provider.clone());
+                }
+                for provider in &seen_providers {
+                    let mut group_written = false;
+                    for model in self
+                        .catalog_models
+                        .iter()
+                        .chain(self.static_model_list().iter())
+                        .filter(|model| &model.provider == provider)
+                    {
+                        let reference = format!("{}/{}", model.provider, model.id);
+                        items.push(dialog::DialogItem {
+                            id: reference.clone(),
+                            title: model.name.clone(),
+                            description: model.id.clone(),
+                            group: if group_written {
+                                String::new()
+                            } else {
+                                group_written = true;
+                                provider.clone()
+                            },
+                            current: reference == current,
+                            shortcut: String::new(),
+                        });
+                    }
+                }
+                dialog::Dialog::new(kind, items)
+            }
+            dialog::DialogKind::SessionPicker => {
+                let current = self.session.meta.id.clone();
+                let items = self
+                    .runtime
+                    .session_store()
+                    .list()
+                    .into_iter()
+                    .map(|meta| dialog::DialogItem {
+                        id: meta.id.clone(),
+                        title: truncate(&meta.title, 60),
+                        description: format!("{} messages · {}", meta.message_count, meta.updated_at),
+                        group: if meta.id == current {
+                            "Current session".into()
+                        } else {
+                            "Other sessions".into()
+                        },
+                        current: meta.id == current,
+                        shortcut: meta.short_id().to_string(),
+                    })
+                    .collect();
+                dialog::Dialog::new(kind, items)
+            }
+            dialog::DialogKind::ThemePicker => {
+                let current = theme::active_theme().name;
+                let items = theme::THEMES
+                    .iter()
+                    .map(|entry| dialog::DialogItem {
+                        id: entry.name.to_string(),
+                        title: entry.name.to_string(),
+                        description: String::new(),
+                        group: if entry.name == current {
+                            "Current theme".into()
+                        } else {
+                            "Themes".into()
+                        },
+                        current: entry.name == current,
+                        shortcut: String::new(),
+                    })
+                    .collect();
+                let mut picker = dialog::Dialog::new(kind, items);
+                picker.theme_original = Some(theme::active_index());
+                picker
+            }
+        };
+        self.dialogs.push(dialog);
+    }
+
+    /// Static provider models (built-in defaults plus config custom models).
+    fn static_model_list(&self) -> Vec<ocr_provider::Model> {
+        ocr_provider::catalog::static_models(self.runtime.config())
+    }
+
+    /// Dismiss the top dialog. Cancelling the theme picker restores the palette
+    /// that was active when it opened.
+    fn close_dialog(&mut self) {
+        if let Some(dialog) = self.dialogs.pop() {
+            if let Some(original) = dialog.theme_original {
+                theme::set_active_theme(original);
+            }
+        }
+    }
+
+    /// Handle a key while a dialog has focus. Dialogs capture keys before the prompt.
+    async fn handle_dialog_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(dialog) = self.dialogs.last_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => return self.close_dialog(),
+            KeyCode::Char('c') if ctrl => return self.close_dialog(),
+            KeyCode::Up => {
+                dialog.move_selection(-1);
+                self.preview_theme_from_dialog();
+                return;
+            }
+            KeyCode::Down => {
+                dialog.move_selection(1);
+                self.preview_theme_from_dialog();
+                return;
+            }
+            KeyCode::PageUp => {
+                dialog.move_selection(-10);
+                return;
+            }
+            KeyCode::PageDown => {
+                dialog.move_selection(10);
+                return;
+            }
+            KeyCode::Backspace => {
+                dialog.pop_char();
+                self.preview_theme_from_dialog();
+                return;
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                // Printable characters filter the list (OpenCode's dialog select).
+                dialog.push_char(c);
+                self.preview_theme_from_dialog();
+                return;
+            }
+            KeyCode::Enter => {}
+            _ => return,
+        }
+        let Some(dialog) = self.dialogs.pop() else {
+            return;
+        };
+        self.accept_dialog(dialog).await;
+    }
+
+    /// Live-preview the theme under the theme picker cursor.
+    fn preview_theme_from_dialog(&mut self) {
+        let Some(dialog) = self.dialogs.last() else {
+            return;
+        };
+        if dialog.kind != dialog::DialogKind::ThemePicker {
+            return;
+        }
+        if let Some(item) = dialog.selected_item() {
+            if let Some((index, _)) = theme::find_theme(&item.id) {
+                theme::set_active_theme(index);
+            }
+        }
+    }
+
+    /// Apply the chosen item of a dialog that has already been popped from the stack.
+    async fn accept_dialog(&mut self, dialog: dialog::Dialog) {
+        let Some(item) = dialog.selected_item().cloned() else {
+            if let Some(original) = dialog.theme_original {
+                theme::set_active_theme(original);
+            }
+            return;
+        };
+        match dialog.kind {
+            dialog::DialogKind::CommandPalette => self.run_command(&item.id).await,
+            dialog::DialogKind::AgentPicker => self.set_agent(&item.id),
+            dialog::DialogKind::ModelPicker => self.set_model(&item.id),
+            dialog::DialogKind::SessionPicker => self.switch_session(&item.id).await,
+            dialog::DialogKind::ThemePicker => match theme::find_theme(&item.id) {
+                Some((index, theme)) => {
+                    theme::set_active_theme(index);
+                    self.add_system(format!("Theme set to {}.", theme.name));
+                }
+                None => {
+                    if let Some(original) = dialog.theme_original {
+                        theme::set_active_theme(original);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Run a command id from the command table (palette selection or keybind).
+    async fn run_command(&mut self, id: &str) {
+        match id {
+            "session.new" => self.handle_slash("/new").await,
+            "session.list" => self.open_dialog(dialog::DialogKind::SessionPicker),
+            "session.rename" => {
+                self.handle_slash("/title").await;
+                self.status = Some(("Rename with /title <new title>".into(), false));
+            }
+            "session.usage" => self.handle_slash("/usage").await,
+            "model.list" => self.open_model_picker().await,
+            "agent.list" => self.open_dialog(dialog::DialogKind::AgentPicker),
+            "agent.cycle" => self.cycle_agent(),
+            "theme.switch" => self.open_dialog(dialog::DialogKind::ThemePicker),
+            "app.toggle_verbose" => self.toggle_verbose(),
+            "app.toggle_sidebar" => {
+                self.show_sidebar = !self.show_sidebar;
+                if self.show_sidebar {
+                    self.refresh_sidebar();
+                }
+            }
+            "app.help" => self.handle_slash("/help").await,
+            "app.compact" => self.handle_slash("/compact").await,
+            "memory.status" => self.handle_slash("/memory status").await,
+            "memory.recap" => self.handle_slash("/memory recap").await,
+            "memory.sync" => self.handle_slash("/memory sync").await,
+            "command.palette.show" => self.open_dialog(dialog::DialogKind::CommandPalette),
+            "app.quit" => self.quit = true,
+            other => self.add_system(format!("Unknown command `{other}`")),
+        }
+    }
+
+    /// Toggle verbose mode (shared by Ctrl+V, the palette and `/verbose`).
+    fn toggle_verbose(&mut self) {
+        self.verbose = !self.verbose;
+        let label = if self.verbose { "ON" } else { "OFF" };
+        self.status = Some((format!("Verbose view {label}"), false));
+        self.add_system(format!(
+            "Verbose view {label}. {}",
+            if self.verbose {
+                "Showing full thinking and full tool input/output."
+            } else {
+                "Showing compact thinking and tool previews."
+            }
+        ));
+    }
+
+    /// Switch to the next built-in agent (Shift+Tab / palette).
+    fn cycle_agent(&mut self) {
+        let names: Vec<String> = self
+            .runtime
+            .agents()
+            .iter()
+            .map(|agent| agent.name.clone())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let current = self.agent_label();
+        let index = names.iter().position(|name| *name == current).unwrap_or(0);
+        let next = names[(index + 1) % names.len()].clone();
+        self.set_agent(&next);
+    }
+
+    /// Make `name` the active agent for the following turns.
+    fn set_agent(&mut self, name: &str) {
+        match self.runtime.resolve_agent(name) {
+            Ok(_) => {
+                self.options.agent = name.to_string();
+                self.session.meta.agent = Some(name.to_string());
+                self.status = Some((format!("Agent: {name}"), false));
+                self.add_system(format!("Switched to agent `{name}`."));
+            }
+            Err(error) => self.add_system(format!("Unknown agent `{name}`: {error}")),
+        }
+    }
+
+    /// Select `reference` (`provider/model`) as the model for the following turns.
+    fn set_model(&mut self, reference: &str) {
+        self.options.model = Some(reference.to_string());
+        self.session.meta.model = Some(reference.to_string());
+        let _ = self.runtime.session_store().save_meta(&self.session.meta);
+        self.status = Some((format!("Model: {}", self.model_label()), false));
+        self.add_system(format!("Switched to model `{reference}`."));
+    }
+
+    /// Open the model picker, refreshing the catalog once per process.
+    async fn open_model_picker(&mut self) {
+        if !self.catalog_loaded {
+            let catalog = self.runtime.provider().catalog(false).await;
+            self.catalog_models = catalog.models;
+            self.catalog_loaded = true;
+        }
+        if self.catalog_models.is_empty() && self.static_model_list().is_empty() {
+            self.add_system("No models available. Run `ocr models` or configure a provider.");
+            return;
+        }
+        self.open_dialog(dialog::DialogKind::ModelPicker);
+    }
+
+    /// Load a stored session into the transcript (session picker selection).
+    async fn switch_session(&mut self, id: &str) {
+        if id == self.session.meta.id {
+            return;
+        }
+        if self.running {
+            self.cancel_worker(true);
+        }
+        match self.runtime.load_session(id) {
+            Ok(session) => {
+                self.session = session;
+                self.items = build_items(&self.session, &self.session.messages);
+                self.items_version = self.items_version.wrapping_add(1);
+                self.line_cache = None;
+                self.history.clear();
+                self.history_pos = None;
+                self.history_draft.clear();
+                if let Some(model) = self.session.meta.model.clone() {
+                    self.options.model = Some(model);
+                }
+                self.status = Some((format!("Resumed {}", self.session.meta.short_id()), false));
+                self.follow = true;
+                self.scroll = usize::MAX;
+                self.refresh_sidebar();
+            }
+            Err(error) => self.add_system(format!("Could not load session {id}: {error}")),
+        }
+    }
+
+    /// True when the `/` autocomplete popup should be shown for the current prompt.
+    fn completion_open(&self) -> bool {
+        if self.running && !self.input.is_empty() && !self.input.iter().collect::<String>().starts_with('/') {
+            return false;
+        }
+        !self.current_completion().is_empty()
+    }
+
+    /// Filtered `/` completion candidates for the current prompt.
+    fn current_completion(&self) -> Vec<dialog::SlashCandidate> {
+        let text: String = self.input.iter().collect();
+        let mut candidates = dialog::slash_candidates(&text);
+        // Once the filter is exactly one command, stop offering the list: Enter should run it.
+        if candidates.len() == 1 && candidates[0].command == text {
+            candidates.clear();
+        }
+        candidates
+    }
+
+    /// Accept the highlighted `/` completion into the prompt.
+    fn accept_completion(&mut self) {
+        let candidates = self.current_completion();
+        if candidates.is_empty() {
+            return;
+        }
+        let index = self.completion.min(candidates.len() - 1);
+        let command = candidates[index].command.clone();
+        // Commands that take free text get a trailing space; verbatim ones stay ready to send.
+        let takes_args = matches!(
+            command.as_str(),
+            "/agent" | "/model" | "/title" | "/memory" | "/theme"
+        );
+        self.set_input(&format!("{command}{}", if takes_args { " " } else { "" }));
+        self.completion = 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // Prompt history (OpenCode `prompt.history.previous/next`)
+    // ---------------------------------------------------------------------
+
+    /// Record a submitted prompt in the recall history.
+    fn push_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Skip consecutive duplicates so holding send does not flood the list.
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_string());
+            // Keep the in-memory history bounded.
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+        self.history_pos = None;
+        self.history_draft.clear();
+    }
+
+    /// Recall the previous prompt (Up). The first recall stashes the live draft.
+    fn history_previous(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_pos {
+            None => {
+                self.history_draft = self.input.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(index) => index - 1,
+        };
+        self.history_pos = Some(next);
+        self.set_input(&self.history[next].clone());
+    }
+
+    /// Walk forward through history (Down), restoring the draft past the newest entry.
+    fn history_next(&mut self) {
+        let Some(position) = self.history_pos else {
+            return;
+        };
+        if position + 1 >= self.history.len() {
+            self.history_pos = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.input = draft;
+            self.cursor = self.input.len();
+            return;
+        }
+        self.history_pos = Some(position + 1);
+        self.set_input(&self.history[position + 1].clone());
+    }
+
+    /// Replace the prompt contents and move the cursor to the end.
+    fn set_input(&mut self, text: &str) {
+        self.input = text.chars().collect();
+        self.cursor = self.input.len();
+    }
+
+    /// True when the cursor is on the first logical line (Up can recall history).
+    fn cursor_on_first_line(&self) -> bool {
+        !self.input[..self.cursor].contains(&'\n')
+    }
+
+    /// True when the cursor is on the last logical line (Down can walk history).
+    fn cursor_on_last_line(&self) -> bool {
+        !self.input[self.cursor..].contains(&'\n')
+    }
+
     async fn handle_key(&mut self, key: KeyEvent) -> Result<(), TuiError> {
+        // Dialogs capture keys before the prompt.
+        if !self.dialogs.is_empty() {
+            self.handle_dialog_key(key).await;
+            return Ok(());
+        }
         // Permission modal captures keys first.
         if self.pending_approval.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -781,20 +1376,82 @@ impl App {
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Configurable keybindings (Ctrl+P palette, Shift+Tab agent cycle, leader chords).
+        // While the `/` completion popup is open it takes Tab, Up/Down and Esc first.
+        let completion = self.current_completion();
+        if completion.len() > 1 {
+            match key.code {
+                KeyCode::Tab | KeyCode::Down => {
+                    self.completion = (self.completion + 1).min(completion.len() - 1);
+                    return Ok(());
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    self.completion = self.completion.saturating_sub(1);
+                    return Ok(());
+                }
+                KeyCode::Esc => {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.completion = 0;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        } else if completion.len() == 1 && matches!(key.code, KeyCode::Tab) {
+            self.accept_completion();
+            return Ok(());
+        }
+        let chord = keybinds::Chord::from_event(&key);
+        if let Some(chord) = chord {
+            self.pending_keys.push(chord);
+            match self.keybinds.classify(&self.pending_keys) {
+                keybinds::BindingMatch::Action(action) => {
+                    self.pending_keys.clear();
+                    self.run_command(action).await;
+                    return Ok(());
+                }
+                keybinds::BindingMatch::Pending => {
+                    // Keep the chord as a pending prefix; the next key may complete it.
+                    return Ok(());
+                }
+                keybinds::BindingMatch::Miss => {
+                    // Not a binding: drop any leader-style prefix and handle this key
+                    // normally so a mistyped leader never swallows typed text.
+                    self.pending_keys.clear();
+                }
+            }
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if self.running {
+                    // Ctrl+C interrupts the turn first; it never closes the session.
                     self.cancel_worker(true);
-                } else {
+                    self.confirm_exit = false;
+                } else if !self.input.is_empty() {
+                    // Clear the draft first: accidentally holding Ctrl+C while pasting
+                    // must never close a long session.
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.confirm_exit = false;
+                    self.status = Some(("Cleared prompt".into(), false));
+                } else if self.confirm_exit {
                     self.quit = true;
+                } else {
+                    // Require a deliberate second Ctrl+C on an empty idle prompt.
+                    self.confirm_exit = true;
+                    self.status = Some(("Press Ctrl+C again to quit".into(), false));
                 }
             }
             KeyCode::Char('d') if ctrl => {
                 if self.input.is_empty() {
                     if self.running {
                         self.cancel_worker(true);
+                    } else if self.confirm_exit {
+                        self.quit = true;
+                    } else {
+                        self.confirm_exit = true;
+                        self.status = Some(("Press Ctrl+D again to quit".into(), false));
                     }
-                    self.quit = true;
                 }
             }
             // Backspace variants: standard DEL, raw 0x7f/0x08 chars, and terminals that send Ctrl+H.
@@ -821,27 +1478,49 @@ impl App {
             }
             KeyCode::PageUp => self.scroll_up(self.last_chat_height.max(4)),
             KeyCode::PageDown => self.scroll_down(self.last_chat_height.max(4)),
+            // OpenCode `prompt.history.previous/next`: move within a multi-line draft first,
+            // otherwise walk submitted prompts. With no history the chat still scrolls.
             KeyCode::Up if self.input.contains(&'\n') && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_cursor_vertical(true);
             }
             KeyCode::Down if self.input.contains(&'\n') && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_cursor_vertical(false);
             }
-            KeyCode::Up => {
-                let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    10
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if self.cursor_on_first_line() && !self.history.is_empty() {
+                    self.history_previous();
+                } else if self.input.contains(&'\n') {
+                    self.move_cursor_vertical(true);
                 } else {
-                    3
-                };
-                self.scroll_up(step);
+                    self.scroll_up(10);
+                }
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if self.cursor_on_last_line() && self.history_pos.is_some() {
+                    self.history_next();
+                } else if self.input.contains(&'\n') {
+                    self.move_cursor_vertical(false);
+                } else {
+                    self.scroll_down(10);
+                }
+            }
+            KeyCode::Up => {
+                if self.cursor_on_first_line() && (!self.history.is_empty() || self.history_pos.is_some()) {
+                    self.history_previous();
+                } else if self.input.contains(&'\n') {
+                    self.move_cursor_vertical(true);
+                } else {
+                    self.scroll_up(3);
+                }
             }
             KeyCode::Down => {
-                let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    10
+                if self.cursor_on_last_line() && self.history_pos.is_some() {
+                    self.history_next();
+                } else if self.input.contains(&'\n') {
+                    self.move_cursor_vertical(false);
                 } else {
-                    3
-                };
-                self.scroll_down(step);
+                    self.scroll_down(3);
+                }
             }
             KeyCode::Home if ctrl => self.scroll_to_top(),
             KeyCode::End if ctrl => self.scroll_to_bottom(),
@@ -866,21 +1545,33 @@ impl App {
                 self.insert_text("\n");
             }
             KeyCode::Enter => {
-                if self.running {
-                    self.status = Some((
-                        "Still working — Esc cancels, approval may be waiting".into(),
-                        true,
-                    ));
-                } else {
-                    let text: String = self.input.iter().collect();
-                    let prompt = text.trim().to_string();
+                let text: String = self.input.iter().collect();
+                let prompt = text.trim().to_string();
+                if prompt.is_empty() {
+                    self.status = None;
+                } else if self.running && !prompt.starts_with('/') {
+                    // OpenCode `delivery: "steer"`: send the prompt into the running turn so
+                    // the model sees it at the next step boundary without cancelling anything.
                     self.input.clear();
                     self.cursor = 0;
-                    if prompt.is_empty() {
-                        self.status = None;
-                    } else if prompt.starts_with('/') {
+                    self.push_history(&prompt);
+                    self.runtime.steer(&prompt).await;
+                    // Show the steering prompt immediately, like a normal user message, so the
+                    // transcript reflects what the model is about to receive.
+                    self.items.push(Item::User(prompt.clone()));
+                    self.items_version = self.items_version.wrapping_add(1);
+                    self.status = Some(("Steered into the running turn".into(), false));
+                    self.add_system(format!(
+                        "Steered: {}. The assistant sees this at its next step without cancelling the turn.",
+                        truncate(&prompt, 80)
+                    ));
+                } else {
+                    self.input.clear();
+                    self.cursor = 0;
+                    if prompt.starts_with('/') {
                         self.handle_slash(&prompt).await;
                     } else {
+                        self.push_history(&prompt);
                         self.submit(&prompt);
                     }
                 }
@@ -1192,6 +1883,19 @@ impl App {
                 self.follow = true;
                 self.refresh_sidebar();
                 self.refresh_memory().await;
+                // Prompts queued during the turn are sent now, oldest first.
+                if let Some(next) = self.queued.pop_front() {
+                    let waiting = self.queued.len();
+                    self.submit(&next);
+                    self.status = Some((
+                        if waiting == 0 {
+                            "Sending queued prompt".into()
+                        } else {
+                            format!("Sending queued prompt ({} more waiting)", waiting)
+                        },
+                        false,
+                    ));
+                }
             }
         }
     }
@@ -1229,6 +1933,9 @@ impl App {
                 }
             }
             AgentEvent::Usage(usage) => self.turn_usage = Some(usage),
+            // The steered prompt is already shown optimistically; the persisted user message
+            // arrives with the turn's session, so nothing extra to render here.
+            AgentEvent::UserSteered { .. } => {}
             AgentEvent::StepFinished { .. } | AgentEvent::TurnFinished { .. } | AgentEvent::Error(_) => {}
         }
     }
@@ -1240,11 +1947,14 @@ impl App {
     fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         // OpenCode-style near-black canvas everywhere.
-        frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(pal().bg).fg(pal().text)),
+            area,
+        );
         if area.width < 24 || area.height < 8 {
             let msg = "terminal too small — resize to at least 24x8";
             frame.render_widget(
-                Paragraph::new(Span::styled(msg, Style::default().fg(MUTED))),
+                Paragraph::new(Span::styled(msg, Style::default().fg(pal().muted))),
                 area,
             );
             return;
@@ -1282,9 +1992,284 @@ impl App {
         self.render_header(frame, chunks[0]);
         self.render_composer(frame, chunks[2]);
         self.render_footer(frame, chunks[3]);
+        // The `/` completion popup floats directly above the composer.
+        if let Some(rect) = self.render_completion(frame, chunks[2]) {
+            let _ = rect;
+        }
         if self.pending_approval.is_some() {
             self.render_approval(frame, area);
         }
+        // Dialogs overlay everything else, last in the stack on top.
+        self.render_dialogs(frame, area);
+    }
+
+    fn render_dialogs(&self, frame: &mut Frame<'_>, area: Rect) {
+        // Only the focused (last) dialog is drawn; earlier entries stay on the stack so
+        // closing a picker returns to whatever opened it, matching OpenCode's dialog stack.
+        let Some(dialog) = self.dialogs.last() else {
+            return;
+        };
+        let width = dialog.kind.width().min(area.width.saturating_sub(2)).max(20);
+        let height = area.height.saturating_sub(4).clamp(6, 22);
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            // OpenCode sits dialogs a quarter of the way down the viewport.
+            y: area.y + (area.height.saturating_sub(height)) / 4,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(pal().border))
+            .style(Style::default().bg(pal().raised).fg(pal().text))
+            .title(Span::styled(
+                format!(" {} ", dialog.kind.title()),
+                Style::default().fg(pal().accent).add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.height < 4 || inner.width < 10 {
+            return;
+        }
+        // Row 0: filter input with a caret and a title placeholder.
+        let filter_line = if dialog.filter.is_empty() {
+            Line::from(vec![
+                Span::styled(" Search ", Style::default().fg(pal().muted_dim)),
+                Span::styled("▌", Style::default().fg(pal().accent)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled(dialog.filter.clone(), Style::default().fg(pal().text)),
+                Span::styled("▌", Style::default().fg(pal().accent)),
+            ])
+        };
+        frame.render_widget(
+            Paragraph::new(filter_line).style(Style::default().bg(pal().raised)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        let divider = Rect {
+            x: inner.x,
+            y: inner.y + 1,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(pal().border),
+            ))),
+            divider,
+        );
+        // Rows: up to two lines of chrome (filter + divider) and one footer hint row.
+        let list_y = inner.y + 2;
+        let list_height = inner.height.saturating_sub(3) as usize;
+        let visible = dialog.visible();
+        if visible.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  No matches",
+                    Style::default().fg(pal().muted),
+                ))),
+                Rect {
+                    x: inner.x,
+                    y: list_y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        } else {
+            // Keep the selected row inside the viewport (scroll offset follows selection).
+            let mut scroll = dialog.scroll.min(visible.len().saturating_sub(1));
+            let selected = dialog.selected.min(visible.len() - 1);
+            if selected < scroll {
+                scroll = selected;
+            }
+            if selected >= scroll + list_height {
+                scroll = selected + 1 - list_height;
+            }
+            let rows = list_height.min(visible.len().saturating_sub(scroll));
+            let width = inner.width as usize;
+            let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
+            let mut last_group = String::new();
+            for offset in 0..rows {
+                let index = visible[scroll + offset];
+                let item = &dialog.items[index];
+                let selected_row = scroll + offset == selected;
+                let group_prefix = if item.group != last_group && !item.group.is_empty() {
+                    last_group = item.group.clone();
+                    Some(item.group.clone())
+                } else {
+                    None
+                };
+                if let Some(group) = group_prefix {
+                    // Group headers are dim labels; the row below carries the item itself.
+                    lines.push(Line::from(Span::styled(
+                        format!(" {} ", group.to_uppercase()),
+                        Style::default().fg(pal().muted_dim).add_modifier(Modifier::BOLD),
+                    )));
+                    if lines.len() >= rows {
+                        break;
+                    }
+                }
+                let marker = if item.current { "●" } else { " " };
+                let legacy_marker = if selected_row { "▸" } else { marker };
+                let title_style = if selected_row {
+                    Style::default()
+                        .bg(pal().raised_high)
+                        .fg(pal().text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(pal().text)
+                };
+                let shortcut = if item.shortcut.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", item.shortcut)
+                };
+                let desc = if item.description.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", truncate(&item.description, 40))
+                };
+                let budget = width.saturating_sub(4 + item.title.width() + desc.width() + shortcut.width());
+                let mut spans = vec![
+                    Span::styled(
+                        format!(" {legacy_marker} "),
+                        if selected_row {
+                            Style::default()
+                                .bg(pal().raised_high)
+                                .fg(pal().accent)
+                                .add_modifier(Modifier::BOLD)
+                        } else if item.current {
+                            Style::default().fg(pal().accent)
+                        } else {
+                            Style::default().fg(pal().muted_dim)
+                        },
+                    ),
+                    Span::styled(item.title.clone(), title_style),
+                    Span::styled(
+                        desc,
+                        if selected_row {
+                            Style::default().bg(pal().raised_high).fg(pal().muted)
+                        } else {
+                            Style::default().fg(pal().muted)
+                        },
+                    ),
+                    Span::raw(" ".repeat(budget)),
+                    Span::styled(
+                        shortcut,
+                        if selected_row {
+                            Style::default().bg(pal().raised_high).fg(pal().accent)
+                        } else {
+                            Style::default().fg(pal().muted_dim)
+                        },
+                    ),
+                ];
+                // Pad short rows so the selection band spans the whole width.
+                spans.push(Span::styled(
+                    " ".repeat(0),
+                    Style::default().bg(pal().raised_high),
+                ));
+                lines.push(Line::from(spans));
+            }
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(pal().raised)),
+                Rect {
+                    x: inner.x,
+                    y: list_y,
+                    width: inner.width,
+                    height: rows as u16,
+                },
+            );
+        }
+        // Footer hints: navigation keys and the entry count.
+        let count = format!(
+            " {}/{} ",
+            dialog.selected.min(visible.len().saturating_sub(1)) + usize::from(!visible.is_empty()),
+            visible.len()
+        );
+        let hints = " ↑↓ move · enter select · esc close ";
+        let footer = Rect {
+            x: inner.x,
+            y: inner.y + inner.height - 1,
+            width: inner.width,
+            height: 1,
+        };
+        let pad = (inner.width as usize).saturating_sub(hints.width() + count.width());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(hints, Style::default().fg(pal().muted_dim)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(count, Style::default().fg(pal().muted)),
+            ]))
+            .style(Style::default().bg(pal().raised)),
+            footer,
+        );
+    }
+
+    /// Render the `/` autocomplete popup above the composer. Returns its rect when shown.
+    fn render_completion(&self, frame: &mut Frame<'_>, composer: Rect) -> Option<Rect> {
+        if !self.completion_open() {
+            return None;
+        }
+        let candidates = self.current_completion();
+        if candidates.is_empty() {
+            return None;
+        }
+        let height = candidates.len().min(6) as u16;
+        let width = composer.width.saturating_sub(2);
+        if composer.y < height + 1 || width < 20 {
+            return None;
+        }
+        let rect = Rect {
+            x: composer.x + 1,
+            y: composer.y - height,
+            width,
+            height,
+        };
+        let selected = self.completion.min(candidates.len() - 1);
+        let lines: Vec<Line<'static>> = candidates
+            .iter()
+            .take(height as usize)
+            .enumerate()
+            .map(|(index, candidate)| {
+                let active = index == selected;
+                let marker = if active { "▸" } else { " " };
+                let style = if active {
+                    Style::default().bg(pal().raised_high).fg(pal().text)
+                } else {
+                    Style::default().bg(pal().raised).fg(pal().muted)
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {marker} "),
+                        if active {
+                            Style::default().bg(pal().raised_high).fg(pal().accent)
+                        } else {
+                            Style::default().bg(pal().raised).fg(pal().muted_dim)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<12}", candidate.command),
+                        style.add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {}", candidate.description), style),
+                ])
+            })
+            .collect();
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(pal().raised)),
+            rect,
+        );
+        Some(rect)
     }
 
     fn render_header(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1296,7 +2281,10 @@ impl App {
         };
         let badge = Span::styled(
             " OC ",
-            Style::default().bg(ACCENT).fg(BG).add_modifier(Modifier::BOLD),
+            Style::default()
+                .bg(pal().accent)
+                .fg(pal().bg)
+                .add_modifier(Modifier::BOLD),
         );
         let mut title = truncate(&self.session.meta.title, 48);
         if self.scroll_below > 0 {
@@ -1316,9 +2304,9 @@ impl App {
             for (index, ch) in shown_title.chars().enumerate() {
                 let pulse = (index + self.spinner * 2) % 16 < 3;
                 let style = if pulse {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    Style::default().fg(pal().accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+                    Style::default().fg(pal().text).add_modifier(Modifier::BOLD)
                 };
                 spans.push(Span::styled(ch.to_string(), style));
             }
@@ -1326,7 +2314,11 @@ impl App {
             spans.push(Span::styled(
                 shown_title,
                 Style::default()
-                    .fg(if self.scroll_below > 0 { WARN } else { TEXT })
+                    .fg(if self.scroll_below > 0 {
+                        pal().warn
+                    } else {
+                        pal().text
+                    })
                     .add_modifier(Modifier::BOLD),
             ));
         }
@@ -1339,7 +2331,7 @@ impl App {
         ) + UnicodeWidthStr::width(right.as_str());
         let pad = (rect.width as usize).saturating_sub(used);
         spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(right, Style::default().fg(MUTED_DIM)));
+        spans.push(Span::styled(right, Style::default().fg(pal().muted_dim)));
         frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     }
 
@@ -1378,14 +2370,13 @@ impl App {
             }
             self.line_cache = Some((self.items_version, inner_width, self.verbose, static_lines));
         }
-        let mut lines = self
-            .line_cache
-            .as_ref()
-            .map(|(_, _, _, cached)| cached.clone())
-            .unwrap_or_default();
+        // Only the cached static transcript is kept between frames; the live tail and the
+        // visible window are rebuilt per frame. Cloning the whole cached transcript on every
+        // redraw was the TUI's dominant memory/CPU cost on long sessions.
+        let mut live_lines: Vec<Line<'static>> = Vec::new();
         if let Some(live) = &self.live {
             push_live_lines(
-                &mut lines,
+                &mut live_lines,
                 live,
                 inner_width,
                 self.spinner,
@@ -1393,7 +2384,12 @@ impl App {
                 &self.expanded_shells,
             );
         }
-        let total = lines.len();
+        let static_count = self
+            .line_cache
+            .as_ref()
+            .map(|(_, _, _, cached)| cached.len())
+            .unwrap_or(0);
+        let total = static_count + live_lines.len();
         let max_scroll = total.saturating_sub(inner_height);
         self.last_max_scroll = max_scroll;
         self.last_chat_height = inner_height;
@@ -1407,8 +2403,28 @@ impl App {
             self.follow = true;
         }
         self.scroll_below = max_scroll.saturating_sub(scroll);
-        let paragraph =
-            Paragraph::new(Text::from(lines.clone())).scroll((scroll.min(u16::MAX as usize) as u16, 0));
+        // Clone only the rows that can be on screen, never the whole transcript.
+        let window = {
+            let cached: &[Line<'static>] = self
+                .line_cache
+                .as_ref()
+                .map(|(_, _, _, cached)| cached.as_slice())
+                .unwrap_or(&[]);
+            let visible = inner_height.min(total - scroll.min(total));
+            let mut rows: Vec<Line<'static>> = Vec::with_capacity(visible.saturating_add(1));
+            let mut index = scroll;
+            while rows.len() < visible && index < total {
+                let line = if index < cached.len() {
+                    cached[index].clone()
+                } else {
+                    live_lines.get(index - cached.len()).cloned().unwrap_or_default()
+                };
+                rows.push(line);
+                index += 1;
+            }
+            rows
+        };
+        let paragraph = Paragraph::new(Text::from(window)).scroll((0, 0));
         frame.render_widget(paragraph, content);
 
         // Thin scrollbar on the right of the chat area when the conversation overflows. Geometry is
@@ -1438,9 +2454,9 @@ impl App {
             };
             frame.render_widget(
                 Block::default().style(Style::default().bg(if self.scrollbar_drag.is_some() {
-                    ACCENT
+                    pal().accent
                 } else {
-                    RAISED_HIGH
+                    pal().raised_high
                 })),
                 thumb,
             );
@@ -1470,6 +2486,27 @@ impl App {
         }
         let mut shell_hits = Vec::new();
         let mut cursor = 0usize;
+        // Search the cached static rows plus the live tail without materializing a combined
+        // transcript (the visible window above is only a per-frame slice).
+        let static_rows: &[Line<'static>] = self
+            .line_cache
+            .as_ref()
+            .map(|(_, _, _, cached)| cached.as_slice())
+            .unwrap_or(&[]);
+        let find_header = |from: usize, needle: &str| -> Option<usize> {
+            (from..total).find(|&index| {
+                let line = if index < static_rows.len() {
+                    &static_rows[index]
+                } else {
+                    &live_lines[index - static_rows.len()]
+                };
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .starts_with(needle)
+            })
+        };
         for call_id in shells {
             let arrow = if self.expanded_shells.contains(&call_id) {
                 "▾"
@@ -1477,14 +2514,7 @@ impl App {
                 "▸"
             };
             let needle = format!("{arrow} ▶ bash");
-            if let Some(offset) = lines[cursor.min(lines.len())..].iter().position(|line| {
-                line.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    .starts_with(&needle)
-            }) {
-                let index = cursor + offset;
+            if let Some(index) = find_header(cursor.min(total), &needle) {
                 cursor = index + 1;
                 if index >= scroll && index < scroll + inner_height {
                     let row = area.y + (index - scroll) as u16;
@@ -1524,32 +2554,35 @@ impl App {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 label,
-                Style::default().bg(ACCENT).fg(BG).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .bg(pal().accent)
+                    .fg(pal().bg)
+                    .add_modifier(Modifier::BOLD),
             ))),
             rect,
         );
     }
 
     fn render_sidebar(&self, frame: &mut Frame<'_>, area: Rect) {
-        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), area);
+        frame.render_widget(Block::default().style(Style::default().bg(pal().raised)), area);
         let inner = Rect {
             x: area.x + 2,
             y: area.y + 1,
             width: area.width.saturating_sub(4),
             height: area.height.saturating_sub(2),
         };
-        let heading = Style::default().fg(MUTED).add_modifier(Modifier::BOLD);
+        let heading = Style::default().fg(pal().muted).add_modifier(Modifier::BOLD);
         let w = inner.width as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
         for wrapped in wrap_text(&self.session.meta.title, w) {
             lines.push(Line::from(Span::styled(
                 wrapped,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(pal().text).add_modifier(Modifier::BOLD),
             )));
         }
         lines.push(Line::from(Span::styled(
             self.session.meta.short_id().to_string(),
-            Style::default().fg(MUTED_DIM),
+            Style::default().fg(pal().muted_dim),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("SESSION", heading)));
@@ -1559,30 +2592,36 @@ impl App {
                 self.session.meta.message_count,
                 self.session.meta.tokens.total()
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(pal().muted),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("MEMORY", heading)));
         for line in &self.memory_lines {
             for wrapped in wrap_text(line, w) {
-                lines.push(Line::from(Span::styled(wrapped, Style::default().fg(MUTED))));
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(pal().muted),
+                )));
             }
         }
         if self.memory_lines.is_empty() {
             lines.push(Line::from(Span::styled(
                 "(loading)",
-                Style::default().fg(MUTED_DIM),
+                Style::default().fg(pal().muted_dim),
             )));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("RECENT SESSIONS", heading)));
         for line in &self.sidebar_sessions {
-            lines.push(Line::from(Span::styled(line.clone(), Style::default().fg(MUTED))));
+            lines.push(Line::from(Span::styled(
+                line.clone(),
+                Style::default().fg(pal().muted),
+            )));
         }
         if self.sidebar_sessions.is_empty() {
             lines.push(Line::from(Span::styled(
                 "(none yet)",
-                Style::default().fg(MUTED_DIM),
+                Style::default().fg(pal().muted_dim),
             )));
         }
         lines.truncate(inner.height as usize);
@@ -1599,12 +2638,12 @@ impl App {
             width,
             height: area.height,
         };
-        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), rect);
+        frame.render_widget(Block::default().style(Style::default().bg(pal().raised)), rect);
         frame.render_widget(
             Block::default()
                 .borders(Borders::LEFT)
-                .border_style(Style::default().fg(ACCENT))
-                .style(Style::default().bg(RAISED)),
+                .border_style(Style::default().fg(pal().accent))
+                .style(Style::default().bg(pal().raised)),
             rect,
         );
         let text_x = rect.x + 2;
@@ -1625,17 +2664,20 @@ impl App {
         // Meta line inside the composer: Agent  Model  OpenCode (like OpenCode's Build / model / provider row).
         let agent = title_case(&self.agent_label());
         let mut meta = vec![
-            Span::styled(agent, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                agent,
+                Style::default().fg(pal().accent).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
             Span::styled(
                 friendly_model_name(&self.model_label()),
-                Style::default().fg(TEXT),
+                Style::default().fg(pal().text),
             ),
             Span::raw("  "),
-            Span::styled("OpenCode", Style::default().fg(MUTED_DIM)),
+            Span::styled("OpenCode", Style::default().fg(pal().muted_dim)),
         ];
         if self.verbose {
-            meta.push(Span::styled("  verbose", Style::default().fg(MUTED_DIM)));
+            meta.push(Span::styled("  verbose", Style::default().fg(pal().muted_dim)));
         }
         let meta_rect = Rect {
             x: text_x,
@@ -1668,7 +2710,7 @@ impl App {
                 let intensity = (1.0 - distance / 3.2).clamp(0.0, 1.0);
                 spans.push(Span::styled(
                     "■",
-                    Style::default().fg(lerp_rgb(MUTED_DIM, ACCENT, intensity)),
+                    Style::default().fg(lerp_rgb(pal().muted_dim, pal().accent, intensity)),
                 ));
             }
             let tool = self
@@ -1679,17 +2721,20 @@ impl App {
                 .unwrap_or_default();
             let tail = format!("  esc interrupt · Working in {dir}{tool}");
             let room = left_room.saturating_sub(dots + 1).max(8);
-            spans.push(Span::styled(truncate(&tail, room), Style::default().fg(MUTED)));
+            spans.push(Span::styled(
+                truncate(&tail, room),
+                Style::default().fg(pal().muted),
+            ));
         } else {
             let (left_text, left_style) = if let Some((message, is_error)) = &self.status {
                 (
                     format!("● Ready · {dir} · {message}"),
-                    Style::default().fg(if *is_error { REMOVED } else { MUTED }),
+                    Style::default().fg(if *is_error { pal().removed } else { pal().muted }),
                 )
             } else {
                 (
                     format!("● Ready · {dir} · {}", self.model_label()),
-                    Style::default().fg(MUTED),
+                    Style::default().fg(pal().muted),
                 )
             };
             spans.push(Span::styled(truncate(&left_text, left_room.max(10)), left_style));
@@ -1703,7 +2748,7 @@ impl App {
         ) + UnicodeWidthStr::width(hints);
         let pad = (area.width as usize).saturating_sub(used);
         spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(hints, Style::default().fg(MUTED_DIM)));
+        spans.push(Span::styled(hints, Style::default().fg(pal().muted_dim)));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -1720,35 +2765,35 @@ impl App {
             height,
         };
         frame.render_widget(Clear, popup);
-        frame.render_widget(Block::default().style(Style::default().bg(RAISED)), popup);
+        frame.render_widget(Block::default().style(Style::default().bg(pal().raised)), popup);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Plain)
-            .border_style(Style::default().fg(WARN))
-            .style(Style::default().bg(RAISED))
+            .border_style(Style::default().fg(pal().warn))
+            .style(Style::default().bg(pal().raised))
             .title(Span::styled(
                 " Permission required ",
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
             ));
         let mut lines = vec![
             Line::from(vec![
-                Span::styled("Tool: ", Style::default().fg(MUTED)),
+                Span::styled("Tool: ", Style::default().fg(pal().muted)),
                 Span::styled(
                     request.tool.clone(),
-                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                    Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Target: ", Style::default().fg(MUTED)),
+                Span::styled("Target: ", Style::default().fg(pal().muted)),
                 Span::styled(
                     truncate(&request.target, width.saturating_sub(12) as usize),
-                    Style::default().fg(TEXT),
+                    Style::default().fg(pal().text),
                 ),
             ]),
             Line::from(""),
             Line::from(Span::styled(
                 " y / Enter allow   ·   n / Esc deny   ·   Ctrl+C deny & cancel ",
-                Style::default().fg(ACCENT),
+                Style::default().fg(pal().accent),
             )),
         ];
         let inner = height.saturating_sub(2) as usize;
@@ -1853,17 +2898,17 @@ fn push_item_lines(
     match item {
         Item::User(text) => {
             // OpenCode-style raised prompt box with a blue accent bar on the left.
-            let panel = Style::default().bg(RAISED);
+            let panel = Style::default().bg(pal().raised);
             let blank = || Line::from(Span::styled(" ".repeat(width), panel));
             let wrapped = wrap_text(text, width.saturating_sub(4).max(8));
             lines.push(blank());
             for line in &wrapped {
                 let pad = width.saturating_sub(3 + UnicodeWidthStr::width(line.as_str()));
                 lines.push(Line::from(vec![
-                    Span::styled(" ▌ ", Style::default().fg(ACCENT).bg(RAISED)),
+                    Span::styled(" ▌ ", Style::default().fg(pal().accent).bg(pal().raised)),
                     Span::styled(
                         format!("{line}{}", " ".repeat(pad)),
-                        Style::default().fg(TEXT).bg(RAISED),
+                        Style::default().fg(pal().text).bg(pal().raised),
                     ),
                 ]));
             }
@@ -1891,9 +2936,9 @@ fn push_item_lines(
                 || text.starts_with("Memory error")
                 || text.starts_with("Unknown command")
             {
-                REMOVED
+                pal().removed
             } else {
-                MUTED
+                pal().muted
             };
             for (index, line) in wrap_text(text, width.saturating_sub(2).max(8)).iter().enumerate() {
                 let prefix = if index == 0 { "• " } else { "  " };
@@ -1934,14 +2979,18 @@ fn push_assistant_lines(
             if index == 0 {
                 spans.push(Span::styled(
                     "thinking · ",
-                    Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
+                    Style::default()
+                        .fg(pal().muted_dim)
+                        .add_modifier(Modifier::ITALIC),
                 ));
             } else {
                 spans.push(Span::raw("           "));
             }
             spans.push(Span::styled(
                 line.clone(),
-                Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(pal().muted_dim)
+                    .add_modifier(Modifier::ITALIC),
             ));
             lines.push(Line::from(spans));
         }
@@ -1949,7 +2998,7 @@ fn push_assistant_lines(
     if !text.is_empty() {
         // Plain assistant prose on the canvas, light text on the near-black background.
         for line in wrap_text(text, width.max(8)) {
-            lines.push(Line::from(Span::styled(line, Style::default().fg(TEXT))));
+            lines.push(Line::from(Span::styled(line, Style::default().fg(pal().text))));
         }
     }
     for tool in tools {
@@ -1967,7 +3016,7 @@ fn push_assistant_lines(
         let frame = spinner.unwrap_or(0);
         lines.push(Line::from(Span::styled(
             format!("{} thinking…", SPINNER[frame % SPINNER.len()]),
-            Style::default().fg(MUTED_DIM),
+            Style::default().fg(pal().muted_dim),
         )));
     }
     lines.push(Line::from(""));
@@ -2012,7 +3061,7 @@ fn push_tool_header(
     let label = format!("{icon} {name}");
     spans.push(Span::styled(
         label.clone(),
-        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
     ));
     if !target.is_empty() {
         let used = UnicodeWidthStr::width(label.as_str()) + 1;
@@ -2041,15 +3090,15 @@ fn push_prefixed_wrapped(
 }
 
 fn style_dim() -> Style {
-    Style::default().fg(MUTED_DIM)
+    Style::default().fg(pal().muted_dim)
 }
 
 fn style_ok() -> Style {
-    Style::default().fg(ADDED)
+    Style::default().fg(pal().added)
 }
 
 fn style_err() -> Style {
-    Style::default().fg(REMOVED)
+    Style::default().fg(pal().removed)
 }
 
 /// Split diff input into logical lines without turning one trailing newline into a blank line.
@@ -2255,7 +3304,9 @@ fn highlight_code(code: &str, lang: Lang, base: Color) -> Vec<Span<'static>> {
             let rest: String = chars[i..].iter().collect();
             spans.push(Span::styled(
                 rest,
-                Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(pal().muted_dim)
+                    .add_modifier(Modifier::ITALIC),
             ));
             return spans;
         }
@@ -2276,7 +3327,7 @@ fn highlight_code(code: &str, lang: Lang, base: Color) -> Vec<Span<'static>> {
                     break;
                 }
             }
-            spans.push(Span::styled(literal, Style::default().fg(ADDED)));
+            spans.push(Span::styled(literal, Style::default().fg(pal().added)));
             continue;
         }
         if c.is_ascii_digit() && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_')) {
@@ -2287,7 +3338,7 @@ fn highlight_code(code: &str, lang: Lang, base: Color) -> Vec<Span<'static>> {
                 number.push(chars[i]);
                 i += 1;
             }
-            spans.push(Span::styled(number, Style::default().fg(WARN)));
+            spans.push(Span::styled(number, Style::default().fg(pal().warn)));
             continue;
         }
         if c.is_ascii_alphabetic() || c == '_' {
@@ -2300,7 +3351,7 @@ fn highlight_code(code: &str, lang: Lang, base: Color) -> Vec<Span<'static>> {
             if is_keyword(&word) {
                 spans.push(Span::styled(
                     word,
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(pal().accent).add_modifier(Modifier::BOLD),
                 ));
             } else {
                 plain.push_str(&word);
@@ -2389,7 +3440,7 @@ fn push_generic_tool(
         icon,
         &tool.name,
         &target,
-        Style::default().fg(TEXT),
+        Style::default().fg(pal().text),
         width,
     );
     if let Some(detail) = tool_detail_summary(tool) {
@@ -2399,7 +3450,9 @@ fn push_generic_tool(
             "  ",
             &detail,
             width,
-            Style::default().fg(MUTED_DIM).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(pal().muted_dim)
+                .add_modifier(Modifier::ITALIC),
         );
     }
     push_tool_output(lines, tool, width, verbose, spinner);
@@ -2552,11 +3605,11 @@ fn push_tool_output(
     let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
         lines.push(Line::from(Span::styled(
             format!("  {} running…", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(WARN),
+            Style::default().fg(pal().warn),
         )));
         return;
     };
-    let color = if tool.is_error { REMOVED } else { MUTED };
+    let color = if tool.is_error { pal().removed } else { pal().muted };
     let marker = if tool.is_error { "✗ " } else { "↳ " };
     push_compact_output(lines, output, width, verbose, color, marker);
 }
@@ -2630,7 +3683,7 @@ fn push_edit_tool(
         "✎",
         "edit",
         &header_target,
-        Style::default().fg(TEXT),
+        Style::default().fg(pal().text),
         width,
     );
     let lang = lang_for_path(path);
@@ -2656,10 +3709,20 @@ fn push_edit_tool(
                 text,
                 width,
                 lang,
-                REMOVED,
+                pal().removed,
                 true,
             ),
-            '+' => push_code_line(lines, "  + ", style_ok(), "    ", text, width, lang, ADDED, true),
+            '+' => push_code_line(
+                lines,
+                "  + ",
+                style_ok(),
+                "    ",
+                text,
+                width,
+                lang,
+                pal().added,
+                true,
+            ),
             _ => push_prefixed_wrapped(
                 lines,
                 "    ",
@@ -2681,7 +3744,7 @@ fn push_edit_tool(
     }
     if tool.done {
         if let Some(output) = tool.output.as_deref() {
-            let color = if tool.is_error { REMOVED } else { MUTED };
+            let color = if tool.is_error { pal().removed } else { pal().muted };
             if !output.trim().is_empty() {
                 push_compact_output(lines, output, width, verbose, color, "↳ ");
             }
@@ -2689,7 +3752,7 @@ fn push_edit_tool(
     } else {
         lines.push(Line::from(Span::styled(
             format!("    {} applying edit…", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(WARN),
+            Style::default().fg(pal().warn),
         )));
     }
 }
@@ -2717,7 +3780,7 @@ fn push_write_tool(
         "✎",
         "write",
         &header_target,
-        Style::default().fg(TEXT),
+        Style::default().fg(pal().text),
         width,
     );
     let lang = lang_for_path(path);
@@ -2727,7 +3790,17 @@ fn push_write_tool(
         // New-file preview in green with syntax highlighting, like an OpenCode write diff.
         let max_lines = if verbose { 80 } else { 6 };
         for line in content_lines.iter().take(max_lines) {
-            push_code_line(lines, "  + ", style_ok(), "    ", line, width, lang, ADDED, true);
+            push_code_line(
+                lines,
+                "  + ",
+                style_ok(),
+                "    ",
+                line,
+                width,
+                lang,
+                pal().added,
+                true,
+            );
         }
         if content_lines.len() > max_lines {
             lines.push(Line::from(Span::styled(
@@ -2741,7 +3814,7 @@ fn push_write_tool(
     }
     if tool.done {
         if let Some(output) = tool.output.as_deref() {
-            let color = if tool.is_error { REMOVED } else { MUTED };
+            let color = if tool.is_error { pal().removed } else { pal().muted };
             push_compact_output(
                 lines,
                 output,
@@ -2754,7 +3827,7 @@ fn push_write_tool(
     } else {
         lines.push(Line::from(Span::styled(
             format!("    {} writing file…", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(WARN),
+            Style::default().fg(pal().warn),
         )));
     }
 }
@@ -2784,7 +3857,7 @@ fn push_bash_tool(
             icon,
             "bash",
             &target,
-            Style::default().fg(TEXT),
+            Style::default().fg(pal().text),
             width,
         );
         return;
@@ -2795,23 +3868,23 @@ fn push_bash_tool(
     push_code_line(
         lines,
         "  $ ",
-        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+        Style::default().fg(pal().muted).add_modifier(Modifier::BOLD),
         "    ",
         command,
         width,
         Lang::HashComment,
-        TEXT,
+        pal().text,
         true,
     );
     let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
         lines.push(Line::from(Span::styled(
             format!("    {} running…", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(WARN),
+            Style::default().fg(pal().warn),
         )));
         return;
     };
     if tool.is_error {
-        push_compact_output(lines, output, width, verbose, REMOVED, "✗ ");
+        push_compact_output(lines, output, width, verbose, pal().removed, "✗ ");
         return;
     }
     // BashTool prefixes "exit_code: N\n"; show a colored status badge and the rest as output.
@@ -2834,11 +3907,39 @@ fn push_bash_tool(
         lines.push(Line::from(Span::styled(format!("    {badge}"), style)));
     }
     if !body.trim().is_empty() {
-        push_compact_output(lines, body, width, verbose, MUTED, "  ");
+        push_compact_output(lines, body, width, verbose, pal().muted, "  ");
     }
 }
 
 /// Read output: dim line numbers + syntax-highlighted code lines in verbose mode.
+/// Translate a model-facing read-tool footer into a short human note.
+///
+/// The read tool tells the model how to continue (`... (120 more lines; use offset=1201 to
+/// continue)`) and the runtime caps oversized results (`... [output truncated]`). Cody
+/// Reichenbach sees these strings in the chat, where they read as a leaked prompt fragment
+/// rather than UI, so the renderer shows a compact ellipsis row instead. The model still
+/// receives the original text untouched.
+fn human_read_note(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("... (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        // "N more lines; use offset=K to continue"
+        if let Some((count, tail)) = rest.split_once(" more line") {
+            let count: usize = count.trim().parse().ok()?;
+            if tail.contains("to continue") {
+                let plural = if count == 1 { "" } else { "s" };
+                return Some(format!("{count} more line{plural} not shown"));
+            }
+        }
+    }
+    if trimmed == "... [output truncated]" {
+        return Some("output truncated".into());
+    }
+    None
+}
+
 fn push_read_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
@@ -2854,13 +3955,13 @@ fn push_read_tool(
         "▸",
         "read",
         &target,
-        Style::default().fg(TEXT),
+        Style::default().fg(pal().text),
         width,
     );
     let Some(output) = tool.output.as_deref().filter(|_| tool.done) else {
         lines.push(Line::from(Span::styled(
             format!("    {} reading…", SPINNER[spinner % SPINNER.len()]),
-            Style::default().fg(WARN),
+            Style::default().fg(pal().warn),
         )));
         return;
     };
@@ -2870,13 +3971,23 @@ fn push_read_tool(
             output,
             width,
             verbose,
-            if tool.is_error { REMOVED } else { MUTED },
+            if tool.is_error { pal().removed } else { pal().muted },
             if tool.is_error { "✗ " } else { "↳ " },
         );
         return;
     }
     let lang = lang_for_path(arg_str(&tool.input, "path").unwrap_or(""));
     for line in output.lines().take(400) {
+        // The read tool appends model-facing pagination hints ("... (N more lines; use offset=K
+        // to continue)") and the runtime may append "... [output truncated]". Neither is
+        // actionable for the human reading the chat, so render them as a quiet ellipsis row.
+        if let Some(note) = human_read_note(line) {
+            lines.push(Line::from(Span::styled(
+                format!("    ⋯ {note}"),
+                Style::default().fg(pal().muted_dim),
+            )));
+            continue;
+        }
         // Read output lines look like "   12| fn main() {"; keep the number dim and highlight code.
         let (number, code) = match line.split_once("| ") {
             Some((number, code)) if number.trim().chars().all(|c| c.is_ascii_digit()) => (Some(number), code),
@@ -2896,11 +4007,18 @@ fn push_read_tool(
                 } else {
                     " ".repeat(prefix_width)
                 }));
-                spans.extend(highlight_code(segment, lang, TEXT));
+                spans.extend(highlight_code(segment, lang, pal().text));
                 lines.push(Line::from(spans));
             }
         } else {
-            push_prefixed_wrapped(lines, "    ", "    ", line, width, Style::default().fg(MUTED));
+            push_prefixed_wrapped(
+                lines,
+                "    ",
+                "    ",
+                line,
+                width,
+                Style::default().fg(pal().muted),
+            );
         }
     }
     if output.lines().count() > 400 {
@@ -3327,6 +4445,39 @@ mod tests {
         assert!(app.quit);
     }
 
+    /// Regression: `ocr tui` must never close on its own. Ctrl+C while a turn is
+    /// running or while a draft exists only interrupts/clears; quitting needs a
+    /// deliberate second Ctrl+C (or Ctrl+D) on an empty, idle prompt.
+    #[tokio::test]
+    async fn tui_only_quits_after_deliberate_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        let ctrl_c = |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+
+        // A draft protects the session: the first Ctrl+C clears it, it does not quit.
+        for ch in "a long unsaved prompt".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(ctrl_c('c')).await.unwrap();
+        assert!(!app.quit, "Ctrl+C with a draft must not quit");
+        assert!(app.input.is_empty(), "the first Ctrl+C clears the draft");
+
+        // A running turn is interrupted, never exited.
+        app.running = true;
+        app.handle_key(ctrl_c('c')).await.unwrap();
+        assert!(!app.quit, "Ctrl+C during a turn must interrupt, not quit");
+        assert!(!app.running);
+
+        // Empty + idle: first press arms the confirmation, second press quits.
+        app.handle_key(ctrl_c('c')).await.unwrap();
+        assert!(!app.quit, "a single Ctrl+C on an empty prompt only arms exit");
+        assert!(app.confirm_exit);
+        app.handle_key(ctrl_c('c')).await.unwrap();
+        assert!(app.quit, "a deliberate second Ctrl+C quits");
+    }
+
     #[test]
     fn verbose_mode_renders_all_thinking_and_tool_output() {
         let reasoning = format!("{}TAIL-OF-THINKING", "reasoning step ".repeat(80));
@@ -3657,12 +4808,12 @@ mod tests {
         assert!(text.contains("Edited src/lib.rs"), "{text}");
         assert_eq!(
             line_fg(&lines, "- let x = 1;"),
-            Some(REMOVED),
+            Some(pal().removed),
             "removed diff line should be red"
         );
         assert_eq!(
             line_fg(&lines, "+ let x = 3;"),
-            Some(ADDED),
+            Some(pal().added),
             "added diff line should be green"
         );
 
@@ -3689,7 +4840,7 @@ mod tests {
         );
         assert_eq!(
             line_fg(&lines, "+ line two"),
-            Some(ADDED),
+            Some(pal().added),
             "write preview should be green"
         );
 
@@ -3712,7 +4863,7 @@ mod tests {
         assert!(text.contains("$ cargo test --workspace"), "{text}");
         assert!(text.contains("✓ exit 0"), "{text}");
         assert!(text.contains("all passed"), "{text}");
-        assert_eq!(line_fg(&lines, "✓ exit 0"), Some(ADDED));
+        assert_eq!(line_fg(&lines, "✓ exit 0"), Some(pal().added));
 
         let failing = ToolView {
             call_id: "c4".into(),
@@ -3726,7 +4877,7 @@ mod tests {
         push_assistant_lines(&mut lines, "", "", &[failing], 100, None, true, &shell_open);
         let text = flatten(&lines);
         assert!(text.contains("✗ exit 7") && text.contains("boom"), "{text}");
-        assert_eq!(line_fg(&lines, "✗ exit 7"), Some(REMOVED));
+        assert_eq!(line_fg(&lines, "✗ exit 7"), Some(pal().removed));
 
         // Compact mode truncates long edit diffs and says how many lines were hidden.
         let big_old: Vec<String> = (0..30).map(|i| format!("old line {i}")).collect();
