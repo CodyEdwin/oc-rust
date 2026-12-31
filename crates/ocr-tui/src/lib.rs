@@ -25,7 +25,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -49,7 +49,7 @@ pub enum TuiError {
     Io(#[from] std::io::Error),
 }
 
-const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SIDEBAR_WIDTH: u16 = 34;
 const MAX_NOTICES: usize = 12;
 
@@ -95,7 +95,8 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
     terminal.clear()?;
 
     let mut events = EventStream::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    // 80 ms matches OpenCode spinner frames and keeps the working dot wave smooth.
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Coalesce bursts of streaming token events into at most ~60 redraws per second. Drawing on
@@ -238,7 +239,6 @@ struct LiveAssistant {
     text: String,
     reasoning: String,
     tools: Vec<ToolView>,
-    started: Instant,
 }
 
 impl LiveAssistant {
@@ -247,7 +247,6 @@ impl LiveAssistant {
             text: String::new(),
             reasoning: String::new(),
             tools: Vec::new(),
-            started: Instant::now(),
         }
     }
 }
@@ -1562,52 +1561,63 @@ impl App {
 
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
         let dir = self.workspace_label();
-        let (left_text, left_style) = if self.running {
-            let tool = self
-                .live
-                .as_ref()
-                .and_then(|live| live.tools.iter().rev().find(|t| !t.done))
-                .map(|t| format!(" · running {}", t.name))
-                .unwrap_or_default();
-            (
-                format!(
-                    "{} Working in {}{} · {:.1}s · Esc cancel",
-                    SPINNER[self.spinner % SPINNER.len()],
-                    dir,
-                    tool,
-                    self.live
-                        .as_ref()
-                        .map(|l| l.started.elapsed().as_secs_f32())
-                        .unwrap_or(0.0)
-                ),
-                Style::default().fg(WARN),
-            )
-        } else if let Some((message, is_error)) = &self.status {
-            (
-                format!("● Ready · {dir} · {message}"),
-                Style::default().fg(if *is_error { REMOVED } else { MUTED }),
-            )
-        } else {
-            (
-                format!("● Ready · {dir} · {}", self.model_label()),
-                Style::default().fg(MUTED),
-            )
-        };
         let hints = if self.running {
-            " PgUp/↑↓ scroll · /help · Ctrl+C cancel "
+            " PgUp/↑↓ scroll · Ctrl+C cancel "
         } else {
             " PgUp/↑↓ scroll · /help · Ctrl+B sidebar · Ctrl+C quit "
         };
         let left_room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(hints) + 1);
-        let left = truncate(&left_text, left_room.max(10));
-        let used = UnicodeWidthStr::width(left.as_str()) + UnicodeWidthStr::width(hints);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if self.running {
+            // OpenCode-style bottom-left working animation: a wave of 10 dots sweeping blue
+            // across dim dots, followed by the interrupt hint and live progress.
+            let dots = 10usize;
+            let wave = (self.spinner as f32 * 0.65) % (dots as f32 + 4.0);
+            for index in 0..dots {
+                let mut distance = (index as f32 - wave).abs();
+                if distance > (dots as f32 + 4.0) / 2.0 {
+                    distance = (dots as f32 + 4.0) - distance;
+                }
+                let intensity = (1.0 - distance / 3.2).clamp(0.0, 1.0);
+                spans.push(Span::styled(
+                    "●",
+                    Style::default().fg(lerp_rgb(MUTED_DIM, ACCENT, intensity)),
+                ));
+            }
+            let tool = self
+                .live
+                .as_ref()
+                .and_then(|live| live.tools.iter().rev().find(|t| !t.done))
+                .map(|t| format!(" · {}", t.name))
+                .unwrap_or_default();
+            let tail = format!("  esc interrupt · Working in {dir}{tool}");
+            let room = left_room.saturating_sub(dots + 1).max(8);
+            spans.push(Span::styled(truncate(&tail, room), Style::default().fg(MUTED)));
+        } else {
+            let (left_text, left_style) = if let Some((message, is_error)) = &self.status {
+                (
+                    format!("● Ready · {dir} · {message}"),
+                    Style::default().fg(if *is_error { REMOVED } else { MUTED }),
+                )
+            } else {
+                (
+                    format!("● Ready · {dir} · {}", self.model_label()),
+                    Style::default().fg(MUTED),
+                )
+            };
+            spans.push(Span::styled(truncate(&left_text, left_room.max(10)), left_style));
+        }
+        let used = UnicodeWidthStr::width(
+            spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .as_str(),
+        ) + UnicodeWidthStr::width(hints);
         let pad = (area.width as usize).saturating_sub(used);
-        let line = Line::from(vec![
-            Span::styled(left, left_style),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(hints, Style::default().fg(MUTED_DIM)),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(hints, Style::default().fg(MUTED_DIM)));
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_approval(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1658,6 +1668,19 @@ impl App {
         lines.truncate(inner);
         frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
     }
+}
+
+/// Blend two RGB colors for the working-dot wave animation.
+fn lerp_rgb(from: Color, to: Color, t: f32) -> Color {
+    let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (from, to) else {
+        return if t > 0.5 { to } else { from };
+    };
+    let t = t.clamp(0.0, 1.0);
+    Color::Rgb(
+        (r1 as f32 + (r2 as f32 - r1 as f32) * t).round() as u8,
+        (g1 as f32 + (g2 as f32 - g1 as f32) * t).round() as u8,
+        (b1 as f32 + (b2 as f32 - b1 as f32) * t).round() as u8,
+    )
 }
 
 fn title_case(value: &str) -> String {
@@ -2841,6 +2864,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2956,7 +2980,15 @@ mod tests {
         assert!(text.contains("Hello Cody Reichenbach"), "{text}");
         assert!(text.contains("thinking · checking files"), "{text}");
         assert!(text.contains("read"), "{text}");
-        assert!(text.contains("running"), "{text}");
+        // OpenCode-style working animation: dot wave + "esc interrupt" bottom-left, no elapsed timer.
+        assert!(
+            text.contains("●●●●") && text.contains("esc interrupt"),
+            "working animation missing: {text}"
+        );
+        assert!(
+            !text.contains("0.0s"),
+            "elapsed timer should not be shown: {text}"
+        );
         // While a turn is running the bottom bar keeps the workspace visible as "Working in <dir>".
         assert!(
             text.contains(&format!("Working in {expected_ws}")),

@@ -1,6 +1,6 @@
 //! End-to-end agent loop tests against a local mock OpenCode Go server.
 
-use ocr_agent::{AgentError, AgentEvent, AgentRuntime, RunOptions};
+use ocr_agent::{AgentEvent, AgentRuntime, RunOptions};
 use ocr_auth::{build_http_client, AuthStore};
 use ocr_config::{Config, Paths};
 use ocr_memory::RememberInput;
@@ -514,14 +514,28 @@ async fn build_agent_asks_permission_and_denial_is_fed_back_to_model() {
 }
 
 #[tokio::test]
-async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
-    let (server, captured) = mock_go(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/models") => models_response(),
-        ("POST", "/openai/v1/chat/completions") => sse(&[
-            &tool_call_chunk("c", "bash", r#"{"command":"echo hi"}"#),
-            "[DONE]",
-        ]),
-        _ => (404, "application/json".into(), "{}".into()),
+async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tools() {
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                // If tools were withheld (null/absent in JSON), this is the forced wrap-up request.
+                if req.body["tools"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                    return sse(&[
+                        &text_chunk("Step limit reached; here is what I finished and what remains."),
+                        "[DONE]",
+                    ]);
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                sse(&[
+                    &tool_call_chunk("c", "bash", r#"{"command":"echo hi"}"#),
+                    "[DONE]",
+                ])
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
     }))
     .await;
     let temp = tempfile::tempdir().unwrap();
@@ -535,7 +549,7 @@ async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
         legacy_config_dir: None,
         isolated: true,
     };
-    // Explicit deny must survive autopilot's auto-approve and step limit triggers.
+    // Explicit deny must survive autopilot's auto-approve and step-limit wrap-up.
     let mut rules = std::collections::BTreeMap::new();
     rules.insert(
         "bash".to_string(),
@@ -559,11 +573,11 @@ async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
     .unwrap()
     .with_go_base(&server);
     let mut session = rt.create_session("autopilot", None).unwrap();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let err = rt
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let outcome = rt
         .run_turn(
             &mut session,
-            "loop forever",
+            "keep going until step limit",
             RunOptions {
                 max_steps: 2,
                 ..Default::default()
@@ -572,8 +586,16 @@ async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
             tx,
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, AgentError::MaxSteps(2)), "{err}");
+        .expect("step limit must produce a final answer, not an error");
+    assert!(
+        outcome
+            .text
+            .contains("Step limit reached; here is what I finished"),
+        "{}",
+        outcome.text
+    );
+    assert_eq!(outcome.tool_calls, 2);
+    assert_eq!(outcome.steps, 3, "2 tool steps + 1 forced wrap-up step");
     let chat: Vec<Request> = captured
         .lock()
         .unwrap()
@@ -581,7 +603,19 @@ async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
         .filter(|r| r.path == "/openai/v1/chat/completions")
         .cloned()
         .collect();
-    assert_eq!(chat.len(), 2);
+    assert_eq!(chat.len(), 3, "two tool calls then a tool-free wrap-up request");
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 2);
+    // Wrap-up request offers zero tools and instructs the model to summarize.
+    assert!(
+        chat[2].body["tools"].is_null(),
+        "wrap-up request must not offer tools"
+    );
+    let wrap_system = chat[2].body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        wrap_system.contains("Step limit reached"),
+        "wrap-up instruction missing: {wrap_system}"
+    );
+    // The second tool request saw the explicit permission denial from step 1.
     let second = chat[1].body["messages"].as_array().unwrap();
     let tool_msg = second.iter().find(|m| m["role"] == "tool").unwrap();
     assert!(
@@ -590,6 +624,22 @@ async fn explicit_deny_rule_beats_autopilot_and_max_steps_is_enforced() {
             .unwrap()
             .contains("permission denied for bash"),
         "{tool_msg}"
+    );
+    // The wrap-up answer was persisted as the final assistant message; no Error event was emitted.
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let last = loaded.messages.last().unwrap();
+    assert!(last
+        .text()
+        .contains("Step limit reached; here is what I finished"));
+    let mut saw_error = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, AgentEvent::Error(_)) {
+            saw_error = true;
+        }
+    }
+    assert!(
+        !saw_error,
+        "wrap-up must finish cleanly without a Turn failed error"
     );
 }
 

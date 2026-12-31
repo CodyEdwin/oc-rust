@@ -22,8 +22,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
 
-/// Default maximum model/tool steps in one user turn.
-pub const DEFAULT_MAX_STEPS: usize = 24;
+/// Default maximum model/tool steps in one user turn. Large enough for real multi-file
+/// tasks; reaching the limit triggers a tool-free wrap-up summary instead of failing.
+pub const DEFAULT_MAX_STEPS: usize = 100;
 /// Maximum memory digest characters injected into each system prompt.
 pub const MEMORY_DIGEST_CHARS: usize = 4_500;
 
@@ -586,9 +587,113 @@ impl AgentRuntime {
             });
         }
 
-        let error = AgentError::MaxSteps(max_steps);
-        let _ = events.send(AgentEvent::Error(error.to_string()));
-        Err(error)
+        // Step limit reached. Never fail the whole turn just because the agent was still making
+        // progress: make one final tool-free model call so the user always gets a usable answer.
+        let _ = events.send(AgentEvent::TextDelta(format!(
+            "\n\n[step limit {max_steps} reached — requesting a final summary without tools]\n"
+        )));
+        let digest = {
+            let mut memory = self.memory.lock().await;
+            memory.digest(MEMORY_DIGEST_CHARS, Some(&session.meta.id))?
+        };
+        let mut system = prompt::build_system_prompt(
+            &agent,
+            &self.config,
+            &self.workspace,
+            &model,
+            &instructions,
+            &digest,
+        );
+        system.push_str(&format!(
+            "\n\n## Step limit reached ({max_steps} steps)\nYou have reached this turn's tool-step limit. Do not call any tools. Write a concise final answer now: summarize what you completed, what is still unfinished, and the exact next steps so the user can say \"continue\" if needed.\n"
+        ));
+        let transcript = prompt::fit_transcript(
+            prompt::transcript_messages(session),
+            prompt::transcript_budget(&model),
+        );
+        let request = ChatRequest {
+            model: model.clone(),
+            session_id: session.meta.id.clone(),
+            system,
+            messages: transcript,
+            // No tools offered, so the model cannot loop again.
+            tools: Vec::new(),
+            max_tokens: options.max_tokens,
+            temperature: options.temperature,
+            reasoning_effort: options.reasoning_effort.clone(),
+        };
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut wrap_usage: Option<TokenTotals> = None;
+        let mut finish_reason: Option<String> = None;
+        match self.provider.stream(request).await {
+            Ok(mut stream) => {
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(StreamEvent::TextDelta(delta)) => {
+                            text.push_str(&delta);
+                            let _ = events.send(AgentEvent::TextDelta(delta));
+                        }
+                        Ok(StreamEvent::ReasoningDelta(delta)) => {
+                            reasoning.push_str(&delta);
+                            let _ = events.send(AgentEvent::ReasoningDelta(delta));
+                        }
+                        Ok(StreamEvent::Usage(usage)) => {
+                            wrap_usage = Some(TokenTotals {
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                cache_read_tokens: usage.cache_read_tokens,
+                                cache_write_tokens: usage.cache_write_tokens,
+                            });
+                        }
+                        Ok(StreamEvent::Finish { reason }) => finish_reason = reason,
+                        // Tool call deltas are intentionally ignored: the wrap-up is tool-free.
+                        Ok(StreamEvent::ToolCallDelta { .. }) => {}
+                        Err(error) => {
+                            let _ = events.send(AgentEvent::Error(error.to_string()));
+                            return Err(error.into());
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = events.send(AgentEvent::Error(error.to_string()));
+                return Err(error.into());
+            }
+        }
+        if let Some(usage) = &wrap_usage {
+            turn_usage.add(usage);
+            let _ = events.send(AgentEvent::Usage(turn_usage.clone()));
+        }
+        if text.trim().is_empty() {
+            text = format!(
+                "Step limit reached after {max_steps} tool steps. Completed work is saved in this session — send \"continue\" to keep going."
+            );
+        }
+        let mut assistant = Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
+        if !reasoning.is_empty() {
+            assistant.parts.push(Part::reasoning(reasoning));
+        }
+        assistant.parts.push(Part::text(text.clone()));
+        assistant.usage = wrap_usage;
+        let message_id = assistant.id.clone();
+        self.session_store.append_message(session, assistant)?;
+        let _ = events.send(AgentEvent::StepFinished {
+            step: max_steps + 1,
+            message_id: message_id.clone(),
+        });
+        let _ = events.send(AgentEvent::TurnFinished {
+            message_id: message_id.clone(),
+            finish_reason: finish_reason.clone().or_else(|| Some("step_limit_wrapup".into())),
+        });
+        Ok(TurnOutcome {
+            assistant_message_id: message_id,
+            text,
+            tool_calls: total_tool_calls,
+            steps: max_steps + 1,
+            usage: turn_usage,
+            finish_reason: finish_reason.or_else(|| Some("step_limit_wrapup".into())),
+        })
     }
 }
 
