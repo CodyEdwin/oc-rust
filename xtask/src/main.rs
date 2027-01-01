@@ -6,6 +6,8 @@
 //! - `cargo xtask bench-memory [--compare-opencode]` (idle TUI peak RSS)
 //! - `cargo xtask version [--verify | --bump minor|patch|major]` (see
 //!   `docs/versioning.md`; the single place version changes are made)
+//! - `cargo xtask release [--bump minor|patch] [--dry-run]` (bump, verify,
+//!   commit, tag, push and verify the published artifact)
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod release;
 mod version;
 
 /// Default RSS ceiling for the idle interactive TUI.
@@ -52,6 +55,21 @@ enum Task {
         /// Allow `--bump major` while the workspace is still 0.x.
         #[arg(long)]
         allow_major_zero: bool,
+    },
+    /// Cut a release: bump, roll the changelog, commit, tag, push, verify the artifact.
+    Release {
+        /// Which component to advance (default: minor, a whole wave).
+        #[arg(long, value_name = "major|minor|patch", default_value = "minor")]
+        bump: String,
+        /// Allow `--bump major` while the workspace is still 0.x.
+        #[arg(long)]
+        allow_major_zero: bool,
+        /// Print the sequence and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the GitHub artifact download + checksum verification.
+        #[arg(long)]
+        skip_artifact: bool,
     },
     /// Run formatting check, clippy, tests and a release build.
     Check,
@@ -106,6 +124,17 @@ fn main() -> Result<()> {
             limit_mib,
             json,
         } => bench_memory(ocr, compare_opencode, limit_mib, json),
+        Task::Release {
+            bump,
+            allow_major_zero,
+            dry_run,
+            skip_artifact,
+        } => release::run(release::Options {
+            bump: version::Bump::parse(&bump)?,
+            allow_major_zero,
+            dry_run,
+            skip_artifact,
+        }),
     }
 }
 
@@ -146,7 +175,7 @@ fn run_cargo(args: &[String], jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-fn check() -> Result<()> {
+pub(crate) fn check() -> Result<()> {
     let cargo = cargo_bin().to_string_lossy().to_string();
     let steps: [(&str, Vec<String>); 4] = [
         (
@@ -446,6 +475,12 @@ fn bench_tui(
         cpu_seconds: cpu,
         exit_code,
     })
+}
+
+/// Default memory gate reused by `cargo xtask release`: the same benchmark a
+/// human would run, at the 50 MiB idle ceiling, so a release cannot skip it.
+pub(crate) fn bench_memory_defaults() -> Result<()> {
+    bench_memory(None, false, DEFAULT_TUI_LIMIT_MIB, false)
 }
 
 fn bench_memory(ocr: Option<PathBuf>, compare_opencode: bool, limit_mib: f64, json: bool) -> Result<()> {

@@ -8,9 +8,10 @@ maintainer: **Cody Reichenbach** — always address him as Cody Reichenbach, nev
 
 - **Project:** `ocr` — standalone Rust implementation of the OpenCode coding agent.
 - **Repo (public):** https://github.com/CodyEdwin/oc-rust
-- **Release:** https://github.com/CodyEdwin/oc-rust/releases/tag/v0.1.0
-  (`ocr-linux-x86_64` + `ocr-linux-x86_64.sha256`, GitHub Actions CI and Release workflows)
-- **Installed binary:** `~/.local/bin/ocr` (on Cody's `PATH`, stripped ~6.8 MiB, `ocr 0.1.0`)
+- **Release:** https://github.com/CodyEdwin/oc-rust/releases/latest
+  (`ocr-linux-x86_64` + `ocr-linux-x86_64.sha256`, GitHub Actions CI and Release workflows);
+  the shipped version is whatever `cargo xtask version` reports
+- **Installed binary:** `~/.local/bin/ocr` (on Cody's `PATH`, stripped ~6.8 MiB; `ocr --version`)
 - **Working copy:** `/home/reich/Projects/oc-rust` (branch `main`)
 - **Handoff baseline commit:** `be469d5` (immediately before this handoff was added)
 - **Lifecycle artifacts from the initial run:** `.opencode/lifecycle/runs/lc-20261231063830-8roy/`
@@ -100,7 +101,7 @@ OpenCode `--version` ≈ 91–97 MiB baseline. `cargo xtask` tasks live in `xtas
 release workflow is `.github/workflows/release.yml` (tag push builds and uploads assets).
 `gh` auth for CodyEdwin now has `repo`, `workflow`, `read:org`, `gist` scopes.
 
-## What exists today (v0.1.0)
+## What exists today
 
 Workspace crates (all commented, Rust 2021, author Cody Reichenbach):
 
@@ -226,7 +227,7 @@ cargo test -p ocr-tui --offline
 cargo test -p ocr-agent --offline
 git -C /home/reich/Projects/oc-rust status -sb
 gh run list --limit 5
-gh release view v0.1.0 --repo CodyEdwin/oc-rust --json assets
+gh release view "v$(cargo xtask version | sed -n 's/^current: \([0-9.]*\).*/\1/p')" --repo CodyEdwin/oc-rust --json assets
 ```
 
 When releasing: bump version in workspace `Cargo.toml` + `CHANGELOG.md`, run `cargo xtask

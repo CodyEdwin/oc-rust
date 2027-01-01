@@ -7,11 +7,11 @@ chosen, bumped, verified and published. It complements
 
 ## Why this exists
 
-`ocr` sat at `0.1.0` for its whole life so far. Every build reported
-`ocr 0.1.0`, every release tag was `v0.1.0`, and "which build am I running?"
-had no answer. That is not a cosmetic problem: the binary is installed by hand
-into `~/.local/bin`, so a stale copy and a fresh one are indistinguishable, and
-a bug report cannot name the build it came from.
+`ocr` sat on its initial release for its whole life so far. Every build
+reported the same number, every release carried the same tag, and "which build
+am I running?" had no answer. That is not a cosmetic problem: the binary is
+installed by hand into `~/.local/bin`, so a stale copy and a fresh one are
+indistinguishable, and a bug report cannot name the build it came from.
 
 The goal is a version that **moves**, that a human can read at a glance, and
 that is impossible to get wrong by hand.
@@ -50,12 +50,12 @@ The only place a version number is written by hand is `Cargo.toml` under
 and the CLI prints it through `env!("CARGO_PKG_VERSION")`. Two rules keep it
 that way:
 
-1. **No version string is hard-coded in a test.** The current CLI test asserts
-   `out == "ocr 0.1.0"`, which fails the moment the version changes. It must
-   assert `format!("ocr {}", env!("CARGO_PKG_VERSION"))` instead.
+1. **No version string is hard-coded in a test.** `crates/ocr-cli/tests/cli.rs`
+   asserts `format!("ocr {}", env!("CARGO_PKG_VERSION"))`, so a bump can never
+   break it and a stale hard-coded number can never hide.
 2. **No version string is hard-coded in documentation.** README and
-   `docs/*.md` refer to "the current release" or link to the changelog, never
-   to a literal `0.1.0`.
+   `docs/*.md` refer to "the latest release" or link to the changelog, never
+   to a literal version.
 
 `cargo xtask version` is the single entry point for reading and changing it (see
 "Tooling" below), so nobody hand-edits three files and forgets the fourth.
@@ -80,21 +80,25 @@ dirty or any check fails. The steps it performs, in order:
 1. **Decide the bump.** `minor` by default (a wave); `patch` for a pure fix
    release; `major` is refused below `1.0.0` unless forced with a reason.
 2. **Bump `Cargo.toml`** — the single hand-editable number — and update
-   `Cargo.lock` by building once.
+   `Cargo.lock` by building once. Then cross-check every version surface.
 3. **Rewrite `CHANGELOG.md`:** rename `## [Unreleased]` to `## [x.y.z] — DATE`
    and open a fresh empty `## [Unreleased]` above it, adding the new link
    reference at the bottom.
-4. **Commit** everything as `Release vX.Y.Z`.
-5. **Tag** `vX.Y.Z` (annotated).
-6. **Push** `main` and the tag. The tag triggers
+4. **Re-run the gates:** `cargo xtask check` and `cargo xtask bench-memory`, so
+   a release can never be cut from a tree that does not pass them.
+5. **Commit** everything as `Release vX.Y.Z`.
+6. **Tag** `vX.Y.Z` (annotated).
+7. **Push** `main` and the tag. The tag triggers
    `.github/workflows/release.yml`, which re-runs `cargo xtask check` and
    `cargo xtask bench-memory --limit-mib 50`, then publishes a GitHub release
    with `ocr-linux-x86_64` and `ocr-linux-x86_64.sha256` attached.
-7. **Verify the artifact, not the intention:** download the published binary
+8. **Verify the artifact, not the intention:** download the published binary
    from the GitHub release, check its sha256 against the published checksum,
    run `ocr --version` and confirm it prints the version just tagged.
 
-A release is not done at step 6. It is done at step 7.
+A release is not done at step 7. It is done at step 8. `cargo xtask release`
+performs all eight; `--skip-artifact` stops after step 7 and `--dry-run` prints
+the sequence and changes nothing.
 
 ## Version surfaces that must all agree
 
@@ -124,14 +128,22 @@ The release is only coherent when every one of these carries the same number.
 
 ## Tooling (implemented in `xtask`, no shell scripts)
 
-Planned as one subcommand with three modes, per the repo rule that all build
-and release logic lives in Rust:
+One subcommand with three modes, plus the release sequence, per the repo rule
+that all build and release logic lives in Rust:
 
     cargo xtask version              # print the current version + the next minor/patch
     cargo xtask version --verify     # cross-check every surface in the table above
     cargo xtask version --bump minor # write Cargo.toml, CHANGELOG.md and Cargo.lock
 
-    cargo xtask release --bump minor [--dry-run]   # the full sequence in "How to cut a release"
+    cargo xtask release [--bump minor|patch] [--dry-run] [--skip-artifact]
+
+`release` runs the sequence in "How to cut a release" end to end: it refuses a
+dirty tree or an empty `[Unreleased]`, bumps and rolls the changelog through the
+same code as `version --bump`, builds once to refresh `Cargo.lock`, runs
+`version --verify`, commits `Release vX.Y.Z`, tags it, pushes `main` and the
+tag, then waits for the Release workflow and verifies the published artifact
+(checksum + `ocr --version`). `--dry-run` prints that sequence and changes
+nothing; `--skip-artifact` stops after the push.
 
 Both read the version from `Cargo.toml` (never from an env var or a hard-coded
 string), and both **fail** rather than guess: an unknown bump word, a dirty

@@ -6,6 +6,21 @@ All notable changes to `ocr` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`cargo xtask release` cuts a release in one Rust command.** `release
+  [--bump minor|patch] [--dry-run] [--skip-artifact]` refuses a dirty tree, a
+  missing or empty `[Unreleased]`, bumps `Cargo.toml` and rolls `CHANGELOG.md`
+  through the same code as `version --bump`, refreshes `Cargo.lock`, runs
+  `version --verify`, commits `Release vX.Y.Z`, tags it, pushes `main` and the
+  tag, then downloads the published `ocr-linux-x86_64` and its `.sha256`,
+  checks the digest and confirms `ocr --version` — the artifact, not the
+  intention. `docs/versioning.md` now describes exactly what exists.
+- **The version is derived in the docs too.** README, `HANDOFF.md` and
+  `docs/parity.md` no longer name a literal version; the install line resolves
+  the latest release tag at run time and the changelog is the single place a
+  number appears.
+
 ### Fixed
 
 - **`lifecycle plan` can no longer delete recorded work.** `plan(replace=true, …)`

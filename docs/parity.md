@@ -1,12 +1,12 @@
 # Parity and roadmap
 
-`ocr` v0.1.0 is a working core replica of the OpenCode coding agent, built in
+`ocr` is a working core replica of the OpenCode coding agent, built in
 Rust with a hard memory budget. This page states exactly what matches OpenCode
 today and what does not.
 
 ## Feature matrix
 
-| Area | OpenCode | ocr v0.1.0 | Notes |
+| Area | OpenCode | ocr | Notes |
 | --- | --- | --- | --- |
 | OpenCode Go subscription login | Console device OAuth + API key | **Yes** | Same `client_id=opencode-cli`, `supports_org_scope`, endpoints, org selection, refresh rotation, revoke, 0600 store. |
 | Go inference | 4 wire protocols | **Yes** | Chat Completions, Responses, Messages, generateContent. Stable `x-opencode-session` headers. |

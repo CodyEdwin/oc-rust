@@ -356,14 +356,20 @@ fn check_binary(root: &Path, version: Version) -> Result<Option<String>> {
 
 /// Run one `cargo xtask version` mode.
 pub fn run(mode: Mode) -> Result<()> {
-    let root = root_dir();
+    run_in(&root_dir(), mode)
+}
+
+/// The same modes, parameterised on the repository root so `release.rs` can
+/// drive an identical bump/verify sequence on another tree (its own tests use
+/// this) without a second implementation drifting out of sync.
+pub fn run_in(root: &Path, mode: Mode) -> Result<()> {
     match mode {
-        Mode::Show => show(&root),
-        Mode::Verify => verify(&root),
+        Mode::Show => show(root),
+        Mode::Verify => verify(root),
         Mode::Bump {
             kind,
             allow_major_zero,
-        } => bump(&root, kind, allow_major_zero),
+        } => bump(root, kind, allow_major_zero),
     }
 }
 

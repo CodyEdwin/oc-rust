@@ -1,6 +1,6 @@
 # ocr — OpenCode, rebuilt in Rust for a fraction of the memory
 
-**Author: Cody Reichenbach** · MIT License · v0.1.0
+**Author: Cody Reichenbach** · MIT License · pre-1.0 (see [CHANGELOG.md](CHANGELOG.md))
 
 `ocr` is a standalone, modular Rust implementation of the OpenCode coding agent.
 It talks to your **OpenCode Go subscription** through the real Console device-login
@@ -18,7 +18,7 @@ Measured on this machine on 2026-12-31; see [docs/benchmark.md](docs/benchmark.m
 for exact numbers, methodology and how to reproduce them with
 `cargo xtask bench-memory --compare-opencode`.
 
-> **Status:** v0.1.0 is a working core replica (Go subscription, streaming agent
+> **Status:** a working core replica (Go subscription, streaming agent
 > loop, tools, sessions, TUI, memory, lifecycle). It is not a line-for-line port
 > of every OpenCode feature. The exact feature matrix and roadmap are in
 > [docs/parity.md](docs/parity.md).
@@ -64,11 +64,15 @@ for exact numbers, methodology and how to reproduce them with
 
 ### Prebuilt binary (Linux x86_64)
 
-Download `ocr-linux-x86_64` from the [v0.1.0 release](https://github.com/CodyEdwin/oc-rust/releases/tag/v0.1.0),
+Download `ocr-linux-x86_64` from the
+[latest release](https://github.com/CodyEdwin/oc-rust/releases/latest),
 verify the checksum, and put it on your `PATH`:
 
 ```sh
-curl -L -o ocr https://github.com/CodyEdwin/oc-rust/releases/download/v0.1.0/ocr-linux-x86_64
+version=$(curl -fsSL https://api.github.com/repos/CodyEdwin/oc-rust/releases/latest | grep -m1 '"tag_name"' | cut -d'"' -f4)
+curl -L -o ocr "https://github.com/CodyEdwin/oc-rust/releases/download/$version/ocr-linux-x86_64"
+curl -L -o ocr.sha256 "https://github.com/CodyEdwin/oc-rust/releases/download/$version/ocr-linux-x86_64.sha256"
+sha256sum -c ocr.sha256
 chmod +x ocr
 sudo install -m 0755 ocr /usr/local/bin/ocr
 ocr --version
