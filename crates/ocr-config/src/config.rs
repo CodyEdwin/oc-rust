@@ -39,6 +39,18 @@ pub enum ConfigError {
         /// Parser diagnostic.
         message: String,
     },
+    /// A configuration file could not be written.
+    ///
+    /// Only [`set_user_config_value`] can produce this: `ocr` reads configuration
+    /// everywhere and writes it in exactly one place (a TUI choice that must
+    /// survive a restart, such as the theme).
+    #[error("failed to write {path}: {source}")]
+    Write {
+        /// File or directory that could not be written.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
 }
 
 /// A model defined inline under `provider.<id>.models`.
@@ -294,6 +306,62 @@ pub fn read_file(path: &Path) -> Result<Value, ConfigError> {
     })
 }
 
+/// Persist a single key into the user's `ocr` config file, creating it if needed.
+///
+/// `ocr` is otherwise read-only with respect to configuration: everything it
+/// needs comes from `opencode.json[.jsonc]` under the user's config directory
+/// or the project root. A runtime choice the user makes *inside* the TUI (the
+/// theme, today) has to survive a restart, and the only durable place for it
+/// is that same file, so this is the one writer.
+///
+/// The write is deliberately narrow: the existing document is parsed, the one
+/// key is set, and the whole document is written back, so unrelated OpenCode
+/// keys — including the ones this crate does not model and keeps in
+/// `Config::extra` — are preserved verbatim. The file is written through a
+/// temporary sibling and renamed so a crash mid-write cannot leave a truncated
+/// config behind, and it is written to the user's `config_dir` (never the
+/// project directory) so a repo is never dirtied by an interactive choice.
+pub fn set_user_config_value(paths: &Paths, key: &str, value: Value) -> Result<PathBuf, ConfigError> {
+    let dir = &paths.config_dir;
+    fs::create_dir_all(dir).map_err(|source| ConfigError::Write {
+        path: dir.clone(),
+        source,
+    })?;
+    // Prefer an existing file so a `.jsonc` the user already maintains stays the
+    // one we edit (and its comments are the unavoidable casualty of rewriting).
+    let target = match first_existing(dir, &["opencode.json", "opencode.jsonc"]) {
+        Some(existing) => existing,
+        None => dir.join("opencode.json"),
+    };
+    let mut document = if target.is_file() {
+        read_file(&target)?
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+    let Some(object) = document.as_object_mut() else {
+        return Err(ConfigError::Parse {
+            path: target,
+            message: "configuration root must be a JSON object".to_string(),
+        });
+    };
+    object.insert(key.to_string(), value);
+    let mut rendered = serde_json::to_string_pretty(&document).map_err(|e| ConfigError::Parse {
+        path: target.clone(),
+        message: e.to_string(),
+    })?;
+    rendered.push('\n');
+    let temp = target.with_extension("json.tmp");
+    fs::write(&temp, rendered).map_err(|source| ConfigError::Write {
+        path: temp.clone(),
+        source,
+    })?;
+    fs::rename(&temp, &target).map_err(|source| ConfigError::Write {
+        path: target.clone(),
+        source,
+    })?;
+    Ok(target)
+}
+
 fn first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|name| dir.join(name)).find(|p| p.is_file())
 }
@@ -318,6 +386,57 @@ pub fn deep_merge(base: &mut Value, overlay: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `set_user_config_value` writes one key and leaves every other key — including
+    /// ones this crate does not model — byte-for-byte intact, and a reload sees it.
+    #[test]
+    fn persisting_a_key_keeps_unrelated_config_and_reloads() {
+        // The shared `ocr-theme-test-<pid>` name was raced by a duplicate test
+        // registration (a doubled `#[test]` attribute), which made one copy delete
+        // the directory while the other was writing into it. Unique per test.
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-config-persist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = Paths {
+            root: dir.clone(),
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("opencode.json");
+        fs::write(
+            &file,
+            r#"{"model":"a/b","share":"manual","someFutureKey":{"nested":true}}"#,
+        )
+        .unwrap();
+
+        let written = set_user_config_value(&paths, "theme", Value::String("magenta".to_string()))
+            .expect("write succeeds");
+        assert_eq!(written, file);
+
+        let reloaded = load_config(&dir, &paths).expect("reload");
+        assert_eq!(reloaded.theme.as_deref(), Some("magenta"));
+        // Keys this crate models and keys it does not both survive the rewrite.
+        assert_eq!(reloaded.model.as_deref(), Some("a/b"));
+        assert_eq!(reloaded.share.as_deref(), Some("manual"));
+        assert_eq!(
+            reloaded.extra.get("someFutureKey"),
+            Some(&serde_json::json!({"nested": true}))
+        );
+
+        // A second write updates the same key rather than adding a duplicate.
+        set_user_config_value(&paths, "theme", Value::String("green".to_string())).unwrap();
+        let reloaded = load_config(&dir, &paths).expect("reload");
+        assert_eq!(reloaded.theme.as_deref(), Some("green"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn defaults_select_autopilot_and_cody() {

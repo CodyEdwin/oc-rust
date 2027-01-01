@@ -89,6 +89,14 @@ const LIFECYCLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_m
 /// Run the interactive UI until the user quits.
 pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOptions) -> Result<(), TuiError> {
     let user_name = runtime.config().user_name();
+    // Honour the theme persisted by an earlier session (`/theme` or the picker).
+    // Before this ran, the choice lived only in a thread-local and every restart
+    // snapped back to theme 0, so the picker looked broken.
+    if let Some(name) = runtime.config().theme.as_deref() {
+        if let Some((index, _)) = crate::theme::find_theme(name) {
+            crate::theme::set_active_theme(index);
+        }
+    }
     if options.agent.trim().is_empty() {
         // Resolve the default lazily through the runtime for a stable header label.
         runtime
@@ -2089,7 +2097,19 @@ impl App {
             dialog::DialogKind::ThemePicker => match theme::find_theme(&item.id) {
                 Some((index, theme)) => {
                     theme::set_active_theme(index);
-                    self.add_system(format!("Theme set to {}.", theme.name));
+                    // Same persistence as `/theme <name>`: a choice made in the
+                    // picker has to survive the restart as well.
+                    let saved = ocr_config::config::set_user_config_value(
+                        self.runtime.paths(),
+                        "theme",
+                        serde_json::Value::String(theme.name.to_string()),
+                    );
+                    self.add_system(match saved {
+                        Ok(_) => format!("Theme set to {}.", theme.name),
+                        Err(error) => {
+                            format!("Theme set to {}, but saving it failed: {error}", theme.name)
+                        }
+                    });
                 }
                 None => {
                     if let Some(original) = dialog.theme_original {
@@ -2807,6 +2827,7 @@ impl App {
             }
             "/memory" => self.handle_memory_command(rest).await,
             "/compact" => self.compact_conversation().await,
+            "/theme" => self.handle_theme_command(rest),
             other => self.add_system(format!("Unknown command `{other}`. Type /help for commands.")),
         }
     }
@@ -2876,6 +2897,47 @@ impl App {
             });
         });
         self.worker = Some(worker);
+    }
+
+    /// Handle `/theme [name]`.
+    ///
+    /// Bare `/theme` opens the picker dialog (the same one the command palette
+    /// uses, with live preview while the cursor moves). `/theme <name>` sets the
+    /// palette immediately and writes it to the user's config so it survives a
+    /// restart; an unknown name lists the bundled themes instead of silently
+    /// doing nothing.
+    fn handle_theme_command(&mut self, rest: &str) {
+        let wanted = rest.trim();
+        if wanted.is_empty() {
+            self.open_dialog(dialog::DialogKind::ThemePicker);
+            return;
+        }
+        let Some((index, theme)) = theme::find_theme(wanted) else {
+            self.add_system(format!(
+                "Unknown theme `{wanted}`. Available: {}.",
+                theme::theme_names().join(", ")
+            ));
+            return;
+        };
+        theme::set_active_theme(index);
+        // Persist the choice so the next launch paints in it. A failed write is
+        // reported but does not undo the palette that is already on screen.
+        let saved = ocr_config::config::set_user_config_value(
+            self.runtime.paths(),
+            "theme",
+            serde_json::Value::String(theme.name.to_string()),
+        );
+        match saved {
+            Ok(path) => self.add_system(format!(
+                "Theme set to {} (saved to {}).",
+                theme.name,
+                path.display()
+            )),
+            Err(error) => self.add_system(format!(
+                "Theme set to {} for this session, but saving it failed: {error}",
+                theme.name
+            )),
+        }
     }
 
     async fn handle_memory_command(&mut self, rest: &str) {
@@ -8551,21 +8613,74 @@ mod tests {
         );
     }
 
-    /// Prose carries bold, italic, strikethrough and inline code onto the canvas.
+    /// Prose and thinking carry bold, italic, strikethrough and inline code onto
+    /// the canvas, and the markers themselves are never drawn.
+    ///
+    /// Cody Reichenbach (2027-01-01) asked for both halves: "thinking blocks must
+    /// be properly indented and formatted; chat text must honour markdown inline
+    /// styles — bold, italic, strikethrough, inline code". The prose half was
+    /// asserted here from the start; the reasoning half was implemented but not
+    /// covered, so a regression that flattened thinking back to one dim style
+    /// would have gone unnoticed.
     #[test]
     fn thinking_and_prose_carry_inline_markdown_styles() {
         let mut lines: Vec<Line<'static>> = Vec::new();
-        push_text_lines(&mut lines, "a **bold** word and `code` here", 80);
+        push_text_lines(
+            &mut lines,
+            "a **bold** word, *ital*, ~~gone~~ and `code` here",
+            80,
+        );
         let styled: Vec<&Span<'static>> = lines.iter().flat_map(|line| line.spans.iter()).collect();
+        let has = |modifier: Modifier| {
+            styled
+                .iter()
+                .any(|span| span.style.add_modifier.contains(modifier))
+        };
+        assert!(has(Modifier::BOLD), "bold must reach the canvas: {styled:?}");
+        assert!(has(Modifier::ITALIC), "italic must reach it: {styled:?}");
+        assert!(
+            has(Modifier::CROSSED_OUT),
+            "strikethrough must reach it: {styled:?}"
+        );
         assert!(
             styled
                 .iter()
-                .any(|span| span.style.add_modifier.contains(Modifier::BOLD)),
-            "bold must reach the canvas: {styled:?}"
+                .any(|span| span.style.fg == Some(pal().warn) && span.content.as_ref() == "code"),
+            "inline code reads in its own colour: {styled:?}"
         );
         // The markers themselves must not be drawn.
         let text: String = styled.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "a bold word and code here");
+        assert_eq!(text, "a bold word, ital, gone and code here");
+
+        // Reasoning gets the same treatment, dimmed: the base style stays dim and
+        // italic, and the emphasis is *added* on top rather than replacing it.
+        let mut reasoning: Vec<Line<'static>> = Vec::new();
+        push_reasoning_lines(&mut reasoning, "so **this** is `that`", 80, true);
+        let spans: Vec<&Span<'static>> = reasoning.iter().flat_map(|line| line.spans.iter()).collect();
+        let bold = spans
+            .iter()
+            .find(|span| span.content.as_ref() == "this")
+            .unwrap_or_else(|| panic!("bold run inside reasoning missing: {spans:?}"));
+        assert!(
+            bold.style.add_modifier.contains(Modifier::BOLD),
+            "bold must survive inside a thinking block: {spans:?}"
+        );
+        assert_eq!(
+            bold.style.fg,
+            Some(pal().muted_dim),
+            "a bold word in thinking stays in the dim thinking colour: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.style.fg == Some(pal().warn) && span.content.as_ref() == "that"),
+            "inline code inside reasoning is coloured too: {spans:?}"
+        );
+        let reasoning_text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            reasoning_text.contains("thinking · so this is that"),
+            "the markers are stripped and the label leads: {reasoning_text:?}"
+        );
     }
 
     /// Thinking hangs under its own label, indented by the label's width, not 12.
@@ -8587,5 +8702,91 @@ mod tests {
                 "continuation lines align under the label: {text:?}"
             );
         }
+    }
+
+    /// `/theme <name>` switches the palette at runtime AND persists it, so the
+    /// choice survives a restart — the half of Cody Reichenbach's request that was
+    /// missing: the picker existed, but `/theme` fell through to "Unknown command"
+    /// and nothing was ever written back to the config.
+    #[tokio::test]
+    async fn slash_theme_switches_the_palette_and_persists_the_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let paths = Paths {
+            root: temp.path().join("home"),
+            config_dir: temp.path().join("home/config"),
+            data_dir: temp.path().join("home/data"),
+            cache_dir: temp.path().join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        paths.ensure_data_dirs().unwrap();
+        let store = Arc::new(tokio::sync::Mutex::new(
+            AuthStore::load(paths.auth_file()).unwrap(),
+        ));
+        let runtime = Arc::new(
+            AgentRuntime::new(
+                &workspace,
+                Config::default(),
+                paths.clone(),
+                store,
+                build_http_client(),
+            )
+            .unwrap(),
+        );
+        let session = runtime.create_session("autopilot", None).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let options = TuiOptions {
+            agent: "autopilot".into(),
+            model: None,
+            auto_approve: None,
+        };
+        let mut app = App::new(runtime.clone(), session, options, tx, "Cody Reichenbach");
+        let original = theme::active_index();
+
+        // A bare `/theme` opens the picker rather than erroring.
+        app.handle_slash("/theme").await;
+        assert!(
+            app.dialogs
+                .last()
+                .is_some_and(|d| d.kind == dialog::DialogKind::ThemePicker),
+            "bare /theme must open the theme picker"
+        );
+        app.close_dialog();
+
+        // `/theme magenta` applies it immediately...
+        app.handle_slash("/theme magenta").await;
+        assert_eq!(theme::active_theme().name, "magenta");
+        assert_eq!(pal().accent, ratatui::style::Color::Rgb(0xff, 0x00, 0xff));
+        assert!(
+            app.notices.iter().any(|m| m.contains("Theme set to magenta")),
+            "the switch must be reported in the transcript"
+        );
+
+        // ...and writes it to the user's config so the next launch starts there.
+        let config_file = paths.config_dir.join("opencode.json");
+        assert!(
+            config_file.is_file(),
+            "the theme choice must be persisted to {}",
+            config_file.display()
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(saved["theme"], serde_json::json!("magenta"));
+        let reloaded = ocr_config::load_config(&workspace, &paths).expect("reload config");
+        assert_eq!(reloaded.theme.as_deref(), Some("magenta"));
+
+        // An unknown name is reported, and leaves the active palette untouched.
+        app.handle_slash("/theme nosuchtheme").await;
+        assert_eq!(theme::active_theme().name, "magenta");
+        assert!(
+            app.notices
+                .iter()
+                .any(|m| m.contains("Unknown theme `nosuchtheme`")),
+            "an unknown theme must be reported, not silently ignored"
+        );
+
+        theme::set_active_theme(original);
     }
 }
