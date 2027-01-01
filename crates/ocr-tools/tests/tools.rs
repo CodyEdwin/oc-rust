@@ -731,3 +731,81 @@ async fn read_grep_and_glob_accept_an_explicit_outside_path() {
         "a relative climb must still be refused: {denied}"
     );
 }
+
+/// `issue(action=list)` must stay well under the tool-output cap even with a
+/// large tracker: one summary line per issue plus a `show` pointer, never the
+/// full detail bodies that used to get cut mid-entry
+/// (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 2).
+#[tokio::test]
+async fn issue_list_summarises_many_issues_within_the_output_budget() {
+    let h = Harness::new();
+    let permissions = PermissionConfig::with_defaults();
+    let auto = AutoApprover;
+    let ctx = h.ctx(&permissions, true, &auto);
+
+    // 60 issues, each with a fat detail body that a full render would dump.
+    let big_detail = "reproduced on every start ".repeat(60);
+    for index in 0..60 {
+        h.registry
+            .execute(
+                "issue",
+                json!({
+                    "action": "report",
+                    "title": format!("issue number {index} about upstream behaviour"),
+                    "detail": big_detail,
+                    "kind": "bug",
+                    "reference": "packages/tui/src/app.tsx"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+
+    let list = h
+        .registry
+        .execute("issue", json!({"action": "list"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        list.chars().count() < ocr_tools::MAX_TOOL_OUTPUT_CHARS,
+        "list must stay under the output cap: {} chars",
+        list.chars().count()
+    );
+    assert!(
+        !list.contains("reproduced on every start"),
+        "list must not dump detail bodies: {list}"
+    );
+    assert!(
+        list.contains("action=show"),
+        "list must point at show for detail: {list}"
+    );
+    assert_eq!(
+        list.lines().filter(|l| l.starts_with("oc_")).count(),
+        40,
+        "default limit is 40 summary lines: {list}"
+    );
+
+    // `show` still returns the full detail for one issue.
+    let shown = h
+        .registry
+        .execute("issue", json!({"action": "show", "id": "oc_0001"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        shown.contains("reproduced on every start"),
+        "show must return the detail body"
+    );
+
+    // A smaller limit is honoured.
+    let limited = h
+        .registry
+        .execute("issue", json!({"action": "list", "limit": 5}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        limited.lines().filter(|l| l.starts_with("oc_")).count(),
+        5,
+        "limit is honoured: {limited}"
+    );
+}

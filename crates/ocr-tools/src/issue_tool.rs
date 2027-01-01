@@ -11,6 +11,11 @@ use crate::{Tool, ToolContext, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+/// Default number of issues the `list` action summarises before it stops and
+/// points at `action=show`. The list is one summary line per issue, so even the
+/// full default stays far below the tool-output cap.
+const LIST_DEFAULT_LIMIT: usize = 40;
+
 /// The always-available `issue` tool.
 ///
 /// The store location is injected from the runtime's [`ocr_config::Paths`] so
@@ -52,7 +57,7 @@ impl Tool for IssueTool {
     }
 
     fn description(&self) -> &'static str {
-        "Report a problem you found in upstream OpenCode itself (bug, UX mismatch, API drift, docs discrepancy) so it is tracked durably. Actions:\n- report: record a new issue (title, detail, kind, optional reference).\n- list: list tracked issues (optional status filter).\n- show: full detail for an issue id.\n- update: change status (open|triaged|resolved|closed) and/or append a note.\n- resolve: mark an issue resolved with an optional note.\n- reopen: move a resolved/closed issue back to open.\nOnly report things about OpenCode/upstream behaviour, not about your own task."
+        "Report a problem you found in upstream OpenCode itself (bug, UX mismatch, API drift, docs discrepancy) so it is tracked durably. Actions:\n- report: record a new issue (title, detail, kind, optional reference).\n- list: one-line summaries per issue (optional status filter, limit); use show for the full detail.\n- show: full detail for an issue id.\n- update: change status (open|triaged|resolved|closed) and/or append a note.\n- resolve: mark an issue resolved with an optional note.\n- reopen: move a resolved/closed issue back to open.\nOnly report things about OpenCode/upstream behaviour, not about your own task."
     }
 
     fn parameters(&self) -> Value {
@@ -78,7 +83,8 @@ impl Tool for IssueTool {
                     "enum": ["open", "triaged", "resolved", "closed"],
                     "description": "New status (update; resolve/reopen set it automatically)."
                 },
-                "note": {"type": "string", "description": "Optional note appended to the issue (update/resolve)."}
+                "note": {"type": "string", "description": "Optional note appended to the issue (update/resolve)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum issues summarised by list (default 40)."}
             },
             "required": ["action"],
             "additionalProperties": false
@@ -132,11 +138,16 @@ impl Tool for IssueTool {
                     .get("status")
                     .and_then(Value::as_str)
                     .and_then(IssueStatus::parse);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(LIST_DEFAULT_LIMIT);
                 let issues = store.list(status);
                 if issues.is_empty() {
                     Ok("No tracked issues.".to_string())
                 } else {
-                    Ok(store.render(&issues))
+                    Ok(store.render_list(&issues, limit))
                 }
             }
             "show" => {

@@ -24,6 +24,17 @@ use std::path::{Path, PathBuf};
 /// Maximum number of issues kept on disk before the oldest resolved ones are dropped.
 pub const MAX_ISSUES: usize = 500;
 
+/// Truncate `text` to `max` characters, adding `…` when it had to be cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// Lifecycle state of one reported issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -342,6 +353,54 @@ impl IssueStore {
         Ok(updated)
     }
 
+    /// One-line summary for an issue: id, status, kind, title and a short
+    /// reference. Used by `list`, where the full detail bodies overflowed the
+    /// tool-output cap and got cut mid-entry (Cody Reichenbach's report,
+    /// 2027-01-01, ~/ocr_issues.md item 2).
+    fn render_summary_line(&self, issue: &Issue) -> String {
+        let mut line = format!(
+            "{} [{}] {} — {}",
+            issue.id,
+            issue.status.as_str(),
+            issue.kind.as_str(),
+            truncate_chars(&issue.title, 120)
+        );
+        if !issue.reference.is_empty() {
+            line.push_str(&format!(" ({})", truncate_chars(&issue.reference, 80)));
+        }
+        let replies = issue.notes.len();
+        if replies > 0 {
+            line.push_str(&format!(" · {replies} note(s)"));
+        }
+        line
+    }
+
+    /// Render a bounded one-line-per-issue listing for the `list` action.
+    ///
+    /// Detail bodies and notes stay behind `show`, so a large tracker never
+    /// overflows the tool-output cap mid-entry; the footer says how many were
+    /// shown and how to read one in full.
+    pub fn render_list(&self, issues: &[Issue], limit: usize) -> String {
+        if issues.is_empty() {
+            return "No tracked OpenCode issues.".to_string();
+        }
+        let total = issues.len();
+        let shown = total.min(limit.max(1));
+        let mut out = String::new();
+        for issue in issues.iter().take(shown) {
+            out.push_str(&self.render_summary_line(issue));
+            out.push('\n');
+        }
+        if total > shown {
+            out.push_str(&format!(
+                "... and {} more issue(s) — use action=list status=<s> or action=show id=<id>\n",
+                total - shown
+            ));
+        }
+        out.push_str("Use action=show id=<id> for the full detail and notes.");
+        out
+    }
+
     /// Render issues as a compact human table for CLI/tool output.
     pub fn render(&self, issues: &[Issue]) -> String {
         if issues.is_empty() {
@@ -349,16 +408,7 @@ impl IssueStore {
         }
         let mut out = String::new();
         for issue in issues {
-            out.push_str(&format!(
-                "{} [{}] {} — {}",
-                issue.id,
-                issue.status.as_str(),
-                issue.kind.as_str(),
-                issue.title
-            ));
-            if !issue.reference.is_empty() {
-                out.push_str(&format!(" ({})", issue.reference));
-            }
+            out.push_str(&self.render_summary_line(issue));
             out.push('\n');
             if !issue.detail.is_empty() {
                 for line in issue.detail.lines() {
