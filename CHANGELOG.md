@@ -30,8 +30,8 @@ All notable changes to `ocr` are documented here. The format follows
   continue on the next line, and the card's click hitbox covers the wrapped rows.
 - **`write`/`edit` may now target paths outside the workspace**, absolute or
   relative, as long as the permission layer allows the call. `read`/`glob`/`grep`
-  stay confined to the workspace, so a read still cannot leak files it was not
-  granted.
+  honour a path Cody names outright (absolute or `~/…`) — see the path-policy fix
+  below — while a relative climb out of the workspace is still refused.
 - **TUI memory and CPU hog.** The chat view cloned the whole rendered transcript
   twice per frame (`line_cache.clone()` + `lines.clone()` into `Text`); it now
   clones only the visible window. Idle peak RSS stays ~8 MiB and a 645-message
@@ -67,6 +67,49 @@ All notable changes to `ocr` are documented here. The format follows
   4. The live transcript rendered in arrival order, so thinking, text and tool
      calls interleave like OpenCode instead of stacking all tool calls at the
      bottom with the reasoning far above.
+- **One path policy for all five file tools.** `read`, `grep`, `glob` and `list`
+  now accept a path named outright (absolute or `~/…`) just as `write`/`edit`
+  already did, so a session can read back `~/ocr_issues.md` with the normal tools
+  instead of a shell heredoc. A relative climb out of the workspace is still
+  refused everywhere.
+- **Silent tool loops stop.** A turn could run 68 model steps and 112 read-only
+  tool calls without writing a word. An identical read-only call already run in
+  the turn is now suppressed with a note instead of re-executed (any mutating call
+  resets the memo), the model gets a stall reminder after 3 textless steps, and at
+  24 it is forced into a tool-free wrap-up answer. The system prompt gains a fixed
+  `## Answer, don't loop` section.
+- **`lifecycle advance to=operate` works from Release.** A `target=released` run
+  errored with "the allowed next phase is done … got operate" even though the
+  documented chain is Release → Operate → Done. It now promotes the target to
+  `operated` and advances.
+- **A stale failing check no longer wedges Verify.** The gate judged every check
+  that had ever failed; a later passing record now supersedes an older failure
+  (evidence is append-only, so a newer pass is the newer truth), while a check
+  whose *latest* record still fails keeps the run in Verify.
+- **`memory` and the injected `<ocr-memory>` digest agree at startup.** Lifecycle
+  artifacts were only read into the memory database by a manual
+  `memory(action=sync_lifecycle)`, so `memory status`/`list` reported 0 while the
+  digest already showed lifecycle state. The runtime now syncs on open.
+- **`lifecycle status` sees legacy `.opencode/lifecycle` runs.** Runs written by an
+  earlier build (and runs whose `current` pointer is gone) were reported as "No
+  lifecycle run in this workspace". Both roots are read now and with no current
+  run the finished runs are listed.
+- **`.ocr/` workspace state is git-ignored automatically.** Starting a lifecycle
+  run in a git repo adds a `.ocr/` rule to `.gitignore` once (existing rules are
+  kept, non-repo workspaces untouched), so `git add -A` can no longer sweep agent
+  state into a project commit.
+- **The `issue` list action summarises instead of flooding.** It dumped every
+  detail body and was cut mid-entry by the 30k tool-output cap. It now prints one
+  line per issue (id, status, kind, title, note count) with an
+  `action=show id=<id>` pointer, an optional `limit` (default 40) and the existing
+  `status` filter.
+- **The shell tool finds `cargo` and gives a POSIX `env`.** `<shell> -c` never
+  sourced `~/.cargo/env`, so `cargo` was "No such file or directory" in a
+  Rust-only workspace; the tool now prepends existing toolchain bin dirs
+  (`~/.cargo/bin`, `~/.local/bin`) to `PATH`. The user's login shell ships an
+  `env` builtin that shadows `/usr/bin/env` and prints the whole environment as
+  one JSON line, so a POSIX `env` function is prepended to the command for
+  POSIX-like shells (`rsh` included).
 
 ### Added
 
@@ -77,6 +120,11 @@ All notable changes to `ocr` are documented here. The format follows
 - The shell tool is now named `shell` like upstream OpenCode (`bash` stays
   accepted as a config/permission/transcript alias) and runs `$SHELL` by default
   (Cody's login shell `rsh`), with `OCR_SHELL` and config `shell` overrides.
+- **Numbered reply markers on the chat scrollbar.** Every assistant text reply
+  gets a clickable dot on the scrollbar track, numbered bottom-up (1 = the most
+  recent answer) and positioned proportionally to its content row, so a marker
+  moves with the text it points at. Clicking a dot jumps the view to that reply;
+  the newest 35 replies are labelled and older ones stay reachable by scrolling.
 - `issue` tool (available to every agent) plus `ocr issues
   list|show|report|update|resolve|reopen`: agents report problems they hit with
   upstream OpenCode itself into a durable `<data>/issues.json` tracker (deduped
