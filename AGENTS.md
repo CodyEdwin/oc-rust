@@ -17,6 +17,11 @@ placeholder.
 - **Never add Python, JavaScript/TypeScript, shell or Make helper scripts** to this
   repository. `scripts/` no longer exists and must not come back. A one-line
   `cargo` invocation in CI YAML or documentation is fine; logic belongs in Rust.
+- **Python is allowed for local throwaway web servers.** Cody Reichenbach's rule:
+  a one-off localhost admin/debug page can be a Python `http.server` app (for
+  example `~/ocr_memory_admin.py`, which lists the per-project memory databases and
+  deletes memories). Keep it **outside the repo tree** — the repository stays
+  Python-free — and never commit Python, JS or shell into `oc-rust`.
 - **C is welcome where comfortable** — low-level, FFI or performance-critical code
   is fine when it is simpler or leaner than Rust, with a safe Rust wrapper and
   comments explaining the boundary.
