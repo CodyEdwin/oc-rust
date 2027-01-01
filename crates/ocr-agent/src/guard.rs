@@ -48,6 +48,84 @@ Restating the request is not progress, and re-running a search whose result you 
 - If you do not, make exactly one new tool call that changes your decision.
 ";
 
+/// Fixed reminder appended (ephemerally, at the tail of the transcript) to the
+/// next request after a step whose visible text drifted out of Cody
+/// Reichenbach's language.
+///
+/// Evidence (2027-01-01, session `ses_d4c41a4a6c0cc1e35ca1a106e8fd2902`, the
+/// Black Ops 3 session): 58 consecutive assistant messages were reported in
+/// Chinese while all 16 user messages were English, and nothing had asked for a
+/// translation. In a terminal those CJK glyphs render as the stray circles and
+/// boxes Cody Reichenbach reported as an ugly chat log. The system prompt now
+/// states the rule; this reminder is the runtime safety net for the steps where
+/// the model ignores it. A constant, so the cached prefix stays byte-identical.
+pub const LANGUAGE_REMINDER: &str = "\
+## Runtime check: reply language drifted (ocr)
+Your last visible reply was not in the language Cody Reichenbach wrote to you in.
+Write your answers, summaries and progress notes in his language (English unless he asked for another).
+Quote code, identifiers, paths and command output verbatim.
+";
+
+/// True for a character written in a script that is not Latin-script prose:
+/// CJK ideographs and kana, Hangul, and Cyrillic. Such a character appearing in
+/// the *visible* reply of an agent that owes Cody Reichenbach an English answer
+/// is the drift this module guards against.
+///
+/// Deliberately narrow: punctuation, symbols, box-drawing and accented Latin
+/// (`é`, `ü`) are all left alone, so a legitimately quoted path or a table never
+/// trips the guard.
+pub fn is_foreign_script(ch: char) -> bool {
+    matches!(ch,
+        '\u{3040}'..='\u{30ff}'   // Hiragana + Katakana
+        | '\u{3400}'..='\u{4dbf}' // CJK Extension A
+        | '\u{4e00}'..='\u{9fff}' // CJK Unified Ideographs
+        | '\u{f900}'..='\u{faff}' // CJK Compatibility Ideographs
+        | '\u{ac00}'..='\u{d7af}' // Hangul syllables
+        | '\u{1100}'..='\u{11ff}' // Hangul Jamo
+        | '\u{0400}'..='\u{04ff}' // Cyrillic
+        | '\u{20000}'..='\u{2a6df}' // CJK Extension B
+    )
+}
+
+/// Count the characters of a visible reply that are written in a foreign script.
+///
+/// Returns `(foreign, total)` over the non-whitespace characters, so prose
+/// written partly in another language is measurable rather than an all-or-nothing
+/// flag. Tools and the runtime never call this on user text.
+pub fn foreign_script_counts(text: &str) -> (usize, usize) {
+    let mut foreign = 0usize;
+    let mut total = 0usize;
+    for ch in text.chars().filter(|c| !c.is_whitespace()) {
+        total += 1;
+        if is_foreign_script(ch) {
+            foreign += 1;
+        }
+    }
+    (foreign, total)
+}
+
+/// True when a visible reply has drifted out of the person's language: at least
+/// [`LANGUAGE_DRIFT_MIN_CHARS`] characters in a foreign script and a real share
+/// of the reply, so quoting one identifier or a single CJK term inside an
+/// English sentence is not treated as drift.
+///
+/// Evidence threshold from the Black Ops 3 session: the drifted messages were
+/// almost entirely Chinese (`为稳妥起见，我再检查 UTF-16 编码。`), far above this
+/// floor, while a legitimate quoted name in English prose stays far below it.
+pub fn reply_looks_foreign(text: &str) -> bool {
+    let (foreign, total) = foreign_script_counts(text);
+    foreign >= LANGUAGE_DRIFT_MIN_CHARS && foreign * 5 >= total
+}
+
+/// Minimum characters in a foreign script before [`reply_looks_foreign`] fires.
+///
+/// Eight, not twelve: the real drifted reply that motivated the guard
+/// (`为稳妥起见，我再检查 UTF-16 编码。`) carries eleven foreign characters, and a
+/// floor above that would have missed the very evidence it was written for. A
+/// legitimately quoted CJK name in English prose is four to six characters, so
+/// it still stays under the floor.
+pub const LANGUAGE_DRIFT_MIN_CHARS: usize = 8;
+
 /// Per-turn loop guard. Cheap: one `BTreeSet` of small keys plus two counters.
 #[derive(Debug, Default)]
 pub struct TurnGuard {
@@ -57,6 +135,9 @@ pub struct TurnGuard {
     silent_steps: usize,
     /// Consecutive steps that produced neither visible text nor a state change.
     stalled_steps: usize,
+    /// Set when the last visible reply drifted out of the person's language, so
+    /// the very next request carries [`LANGUAGE_REMINDER`].
+    language_drift: bool,
 }
 
 impl TurnGuard {
@@ -126,6 +207,10 @@ impl TurnGuard {
     }
 
     /// Record the outcome of one finished step.
+    ///
+    /// `visible_text` is the text the person actually saw: it feeds the silent
+    /// and stall counters *and* the language check, so one call tells the guard
+    /// everything a step revealed.
     pub fn end_step(&mut self, visible_text: bool, changed_workspace: bool) {
         self.silent_steps = if visible_text { 0 } else { self.silent_steps + 1 };
         self.stalled_steps = if visible_text || changed_workspace {
@@ -133,6 +218,26 @@ impl TurnGuard {
         } else {
             self.stalled_steps + 1
         };
+    }
+
+    /// Feed one step's visible text to the language check.
+    ///
+    /// Kept separate from [`Self::end_step`] so the counter logic stays a pure
+    /// function of *whether* there was text; only the caller has the text itself.
+    /// Called for every step, tool-only steps included (`""` simply leaves the
+    /// previous verdict alone): a step that said nothing new is not evidence that
+    /// the language was fixed, so only a non-empty, in-language reply clears it.
+    pub fn note_visible_text(&mut self, visible: &str) {
+        if visible.trim().is_empty() {
+            return;
+        }
+        self.language_drift = reply_looks_foreign(visible);
+    }
+
+    /// True when the next request should carry [`LANGUAGE_REMINDER`] because the
+    /// last visible reply was written in a script Cody Reichenbach does not use.
+    pub fn language_drifted(&self) -> bool {
+        self.language_drift
     }
 
     /// True when the next request should carry [`STALL_REMINDER`].
@@ -532,6 +637,44 @@ mod tests {
         }
         assert!(guard.should_force_wrap_up());
         assert_eq!(guard.stalled_steps(), STALL_LIMIT);
+    }
+
+    #[test]
+    fn a_reply_in_a_foreign_script_flags_language_drift_until_a_clean_reply() {
+        let mut guard = TurnGuard::new();
+        assert!(!guard.language_drifted(), "a fresh turn is not drifted");
+
+        // The live Black Ops 3 reply: mostly Chinese prose in an English session.
+        guard.note_visible_text("为稳妥起见，我再检查 UTF-16 编码。");
+        assert!(guard.language_drifted(), "CJK prose must flag drift");
+
+        // A tool-only step says nothing new, so the flag must survive it.
+        guard.note_visible_text("   ");
+        assert!(guard.language_drifted(), "silence is not evidence of a fix");
+
+        // One clean English reply clears it again.
+        guard.note_visible_text("The session file order is fine.");
+        assert!(!guard.language_drifted());
+    }
+
+    #[test]
+    fn an_identifier_quoted_in_english_prose_is_not_language_drift() {
+        // Quoting a name or path is normal; only a real share of foreign script
+        // counts, so a legitimate English answer never trips the guard.
+        assert!(!reply_looks_foreign(
+            "The `会话文件` field is written last, see crates/ocr-session/src/lib.rs."
+        ));
+        assert!(!reply_looks_foreign("Café and naïve — accented Latin is not drift."));
+        let (foreign, total) = foreign_script_counts("abc 为稳 定");
+        assert_eq!(foreign, 3);
+        assert!(total > foreign);
+    }
+
+    #[test]
+    fn done_language_reminder_text_is_stable_for_prompt_caching() {
+        // Constant, like STALL_REMINDER, so the cached prefix stays byte-identical.
+        assert!(LANGUAGE_REMINDER.contains("reply language drifted"));
+        assert!(!LANGUAGE_REMINDER.contains('{'));
     }
 
     #[test]

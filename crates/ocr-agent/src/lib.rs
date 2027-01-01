@@ -700,6 +700,13 @@ impl AgentRuntime {
                 // the provider's cached prompt prefix intact.
                 transcript.push(ocr_provider::ProviderMessage::user(guard::STALL_REMINDER));
             }
+            // Language reminder: the last visible reply drifted out of Cody
+            // Reichenbach's language (live evidence: 58 Chinese replies in an
+            // English session). Appended at the tail, ephemeral like the stall
+            // reminder, so the cached prefix above stays byte-identical.
+            if guard.language_drifted() {
+                transcript.push(ocr_provider::ProviderMessage::user(guard::LANGUAGE_REMINDER));
+            }
             let request = ChatRequest {
                 model: model.clone(),
                 session_id: session.meta.id.clone(),
@@ -943,8 +950,11 @@ impl AgentRuntime {
                 }
             }
             // Feed the loop guard: a step that wrote visible text or changed the
-            // workspace is progress; anything else is another silent read.
+            // workspace is progress; anything else is another silent read. The
+            // visible text also feeds the language check, so a reply that drifted
+            // out of Cody Reichenbach's language is nudged back on the next request.
             guard.end_step(!text.trim().is_empty(), changed_workspace);
+            guard.note_visible_text(&text);
             assistant.usage = stream_usage;
             let message_id = assistant.id.clone();
             self.session_store.append_message(session, assistant)?;

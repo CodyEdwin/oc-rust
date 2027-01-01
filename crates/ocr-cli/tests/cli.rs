@@ -252,7 +252,9 @@ async fn version_help_agents_and_configurable_user_name() {
     let ws = Workspace::new();
     let (code, out, _) = run(ws.command(&["--version"], &[])).await;
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "ocr 0.1.0");
+    // Derived, never typed: a literal version here breaks on every bump
+    // (see docs/versioning.md, "The version is derived, never typed").
+    assert_eq!(out.trim(), format!("ocr {}", env!("CARGO_PKG_VERSION")));
 
     let (code, out, _) = run(ws.command(&["agents"], &[])).await;
     assert_eq!(code, 0);

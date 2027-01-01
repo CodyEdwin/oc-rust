@@ -1243,6 +1243,74 @@ async fn stall_reminder_is_not_persisted_into_the_session() {
     drop(temp);
 }
 
+#[tokio::test]
+async fn a_drifted_reply_is_nudged_back_within_the_same_turn() {
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Drifted reply *and* a tool call, so the turn continues and
+                    // the guard gets a chance to nudge the next request.
+                    sse(&[
+                        &text_chunk("为稳妥起见，我再检查一下这个仓库的内容。"),
+                        &tool_call_chunk("call_read_1", "read", r#"{"path":"notes.md"}"#),
+                    ])
+                } else {
+                    sse(&[&text_chunk("Back in English: notes.md is clear.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    std::fs::write(rt.workspace().join("notes.md"), "hello\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &mut session,
+        "check the notes file",
+        RunOptions::default(),
+        Arc::new(AutoApprover),
+        tx,
+    )
+    .await
+    .unwrap();
+    let _events = drain(rx).await;
+
+    let requests: Vec<_> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(requests.len(), 2, "the tool call continues the turn");
+    let second_tail = serde_json::to_string(&requests[1].body["messages"]).unwrap();
+    assert!(
+        second_tail.contains("reply language drifted"),
+        "the language reminder must sit at the tail of the next request: {second_tail}"
+    );
+    // Ephemeral, like the stall reminder: never persisted into the session.
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let persisted: String = loaded
+        .messages
+        .iter()
+        .map(|m| m.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !persisted.contains("reply language drifted"),
+        "the language reminder must stay ephemeral: {persisted}"
+    );
+    drop(temp);
+}
+
 /// The live cm-research pattern, reproduced: the model re-runs the *same*
 /// read-only `cd … && grep …` shell chain on step after step without writing a
 /// word (evidence: 68 such steps in one turn, 46 of them restating the request).

@@ -108,6 +108,23 @@ pub fn build_system_prompt(
     prompt.push_str(
         "Use tools to inspect first, make focused changes, and verify your work. Prefer absolute certainty over guessing.\n\n",
     );
+    // Cody Reichenbach's report (2027-01-01, session
+    // `ses_d4c41a4a6c0cc1e35ca1a106e8fd2902`, the Black Ops 3 session): from line
+    // 309 onwards the assistant switched to Chinese mid-session — 58 replies in
+    // Chinese while all 16 user turns were English, and nothing ever asked for a
+    // translation. He saw the CJK codepoints as stray circles and boxes in the chat
+    // log. The prompt had no language rule at all, so the model was free to drift.
+    // Fixed text with no interpolation, so the cached prompt prefix stays stable.
+    prompt.push_str(&format!(
+        "## Language\n\
+         Always reply in the same language {user_name} wrote the request in — English when the\n\
+         request is English. This is the default for every message and every tool result:\n\
+         - Never switch to another language (Chinese, Japanese, Korean and so on) on your own.\n\
+         - Code, identifiers and quoted source stay verbatim, but your own explanation, summary\n\
+           and reasoning stay in {user_name}'s language.\n\
+         - Only reply in another language when {user_name} explicitly asks for one.\n\
+         - Before sending, check the reply is in {user_name}'s language; if it drifted, rewrite it.\n\n"
+    ));
     // Cody Reichenbach's report (2027-01-01): a cm-research turn ran 68 steps of
     // read-only exploration without writing one visible word, restating his
     // question in reasoning on every step. The runtime now suppresses repeats and
