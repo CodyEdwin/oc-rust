@@ -6,6 +6,7 @@
 //! the agent's permission policy, feeds results back to the model and repeats
 //! until a final answer (or `max_steps`).
 
+pub mod guard;
 pub mod prompt;
 
 use futures_util::StreamExt;
@@ -477,17 +478,40 @@ impl AgentRuntime {
             .max(1);
         let mut turn_usage = TokenTotals::default();
         let mut total_tool_calls = 0usize;
+        // Loop/stall guard for this turn: suppresses repeated read-only calls,
+        // reminds the model to answer after silent steps, and forces a tool-free
+        // wrap-up when the turn stops making progress (see `crate::guard`).
+        let mut guard = guard::TurnGuard::new();
+        let mut forced_wrap_up_reason: Option<String> = None;
 
         for step in 0..max_steps {
             // Drain any steering prompts submitted while the previous step was streaming.
             // They become user messages in the same turn, so the model sees them at this
             // step boundary exactly like OpenCode's `delivery: "steer"` inbox.
+            let mut steered_this_step = false;
             for steer in self.take_steering() {
                 let message = Message::user(steer);
                 let message_id = message.id.clone();
                 let text = message.text();
                 self.session_store.append_message(session, message)?;
                 let _ = events.send(AgentEvent::UserSteered { message_id, text });
+                steered_this_step = true;
+            }
+            if steered_this_step {
+                // A fresh instruction from Cody Reichenbach resets the stall
+                // counters: any reminder measured against the previous request
+                // would be stale.
+                guard = guard::TurnGuard::new();
+            }
+            // The loop breaker: a turn that has produced no visible text and no
+            // workspace change for many steps exits to a tool-free answer instead
+            // of spinning forever (live evidence: 68 silent steps in one turn).
+            if guard.should_force_wrap_up() {
+                forced_wrap_up_reason = Some(format!(
+                    "no visible reply and no workspace change for {} steps",
+                    guard.stalled_steps()
+                ));
+                break;
             }
             // Rebuild the digest every step so lifecycle/memory tool calls are reflected immediately.
             let digest = {
@@ -502,10 +526,19 @@ impl AgentRuntime {
                 &instructions,
                 &digest,
             );
-            let transcript = prompt::fit_transcript(
+            let mut transcript = prompt::fit_transcript(
                 prompt::transcript_messages(session),
                 prompt::transcript_budget(&model),
             );
+            // Stall reminder: after a few steps with no visible reply, put a fixed
+            // note at the very end of the transcript (ephemeral — never persisted,
+            // never part of the cached prefix) so the model is told that silently
+            // restating the request is not progress.
+            if guard.needs_reminder() {
+                // A fixed string (no counters): the same bytes on every step keep
+                // the provider's cached prompt prefix intact.
+                transcript.push(ocr_provider::ProviderMessage::user(guard::STALL_REMINDER));
+            }
             let request = ChatRequest {
                 model: model.clone(),
                 session_id: session.meta.id.clone(),
@@ -662,6 +695,7 @@ impl AgentRuntime {
                 http: &self.http,
                 shell: &shell,
             };
+            let mut changed_workspace = false;
             for call in calls {
                 total_tool_calls += 1;
                 let _ = events.send(AgentEvent::ToolStart {
@@ -669,7 +703,19 @@ impl AgentRuntime {
                     name: call.name.clone(),
                     input: call.input.clone(),
                 });
-                let result: Result<String, ToolError> = if let Some(error) = call.parse_error.clone() {
+                // Repeat suppression: an identical read-only call whose result is
+                // already in the transcript is not executed again. Live evidence
+                // (68 silent steps, 112 reads) shows the model happily re-running
+                // the same search instead of answering; feeding back this message
+                // breaks the loop without spending a model call.
+                let repeat = if call.parse_error.is_none() && agent.allows_tool(&call.name) {
+                    guard.suppress(&call.name, &call.input)
+                } else {
+                    None
+                };
+                let result: Result<String, ToolError> = if let Some(message) = repeat {
+                    Ok(message)
+                } else if let Some(error) = call.parse_error.clone() {
                     Err(ToolError::Invalid(error))
                 } else if !agent.allows_tool(&call.name) {
                     Err(ToolError::Denied(format!(
@@ -677,6 +723,18 @@ impl AgentRuntime {
                         call.name, agent.name
                     )))
                 } else {
+                    // Two different questions, two different predicates:
+                    // * suppressing a repeat needs certainty, so any call that
+                    //   might write clears the read memo;
+                    // * counting a step as progress only needs "did this change
+                    //   anything", so a read-only chain that happens to end in
+                    //   `echo` or `kill` still does not reset the stall counter.
+                    if guard::TurnGuard::is_mutating(&call.name, &call.input) {
+                        guard.note_mutating();
+                    }
+                    if !guard::TurnGuard::is_exploration(&call.name, &call.input) {
+                        changed_workspace = true;
+                    }
                     self.tools
                         .execute(&call.name, call.input.clone(), &tool_ctx)
                         .await
@@ -717,6 +775,9 @@ impl AgentRuntime {
                     }
                 }
             }
+            // Feed the loop guard: a step that wrote visible text or changed the
+            // workspace is progress; anything else is another silent read.
+            guard.end_step(!text.trim().is_empty(), changed_workspace);
             assistant.usage = stream_usage;
             let message_id = assistant.id.clone();
             self.session_store.append_message(session, assistant)?;
@@ -726,11 +787,16 @@ impl AgentRuntime {
             });
         }
 
-        // Step limit reached. Never fail the whole turn just because the agent was still making
-        // progress: make one final tool-free model call so the user always gets a usable answer.
-        let _ = events.send(AgentEvent::TextDelta(format!(
-            "\n\n[step limit {max_steps} reached — requesting a final summary without tools]\n"
-        )));
+        // Either the step limit ran out or the stall guard broke the loop. Never
+        // fail the whole turn because the agent was still going: make one final
+        // tool-free model call so the user always gets a usable answer.
+        let wrap_up_note = match &forced_wrap_up_reason {
+            Some(reason) => format!("\n\n[loop guard: {reason} — requesting a final answer without tools]\n"),
+            None => {
+                format!("\n\n[step limit {max_steps} reached — requesting a final summary without tools]\n")
+            }
+        };
+        let _ = events.send(AgentEvent::TextDelta(wrap_up_note));
         let digest = {
             let mut memory = self.memory.lock().await;
             memory.digest(MEMORY_DIGEST_CHARS, Some(&session.meta.id))?
@@ -743,9 +809,17 @@ impl AgentRuntime {
             &instructions,
             &digest,
         );
-        system.push_str(&format!(
-            "\n\n## Step limit reached ({max_steps} steps)\nYou have reached this turn's tool-step limit. Do not call any tools. Write a concise final answer now: summarize what you completed, what is still unfinished, and the exact next steps so the user can say \"continue\" if needed.\n"
-        ));
+        // The wrap-up instruction differs per reason, but each variant is a fixed
+        // string so the cached prompt prefix is unaffected by anything dynamic.
+        let wrap_up_section = match &forced_wrap_up_reason {
+            Some(reason) => format!(
+                "\n\n## Loop guard tripped ({reason})\nThis turn made no visible reply and no workspace change for many steps. Do not call any tools. Answer the question that was actually asked, in plain text, right now. If the work is unfinished, say exactly what you found, what you did not verify, and the single next step.\n"
+            ),
+            None => format!(
+                "\n\n## Step limit reached ({max_steps} steps)\nYou have reached this turn's tool-step limit. Do not call any tools. Write a concise final answer now: summarize what you completed, what is still unfinished, and the exact next steps so the user can say \"continue\" if needed.\n"
+            ),
+        };
+        system.push_str(&wrap_up_section);
         let transcript = prompt::fit_transcript(
             prompt::transcript_messages(session),
             prompt::transcript_budget(&model),
@@ -805,9 +879,16 @@ impl AgentRuntime {
             let _ = events.send(AgentEvent::Usage(turn_usage.clone()));
         }
         if text.trim().is_empty() {
-            text = format!(
-                "Step limit reached after {max_steps} tool steps. Completed work is saved in this session — send \"continue\" to keep going."
-            );
+            // Even a model that ignores the tool-free instruction must not leave
+            // Cody Reichenbach without text: emit what the guard knows.
+            text = match &forced_wrap_up_reason {
+                Some(reason) => format!(
+                    "Loop guard stopped this turn after {reason}. No visible answer was produced — the work so far is saved in this session; send \"continue\" to resume."
+                ),
+                None => format!(
+                    "Step limit reached after {max_steps} tool steps. Completed work is saved in this session — send \"continue\" to keep going."
+                ),
+            };
         }
         let mut assistant = Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
         if !reasoning.is_empty() {
@@ -817,21 +898,33 @@ impl AgentRuntime {
         assistant.usage = wrap_usage;
         let message_id = assistant.id.clone();
         self.session_store.append_message(session, assistant)?;
+        // Distinguish the loop breaker from the step limit so the session log
+        // shows *why* the turn stopped, and report the real step count.
+        let wrap_reason = if forced_wrap_up_reason.is_some() {
+            "loop_guard_wrapup"
+        } else {
+            "step_limit_wrapup"
+        };
+        let wrap_steps = if forced_wrap_up_reason.is_some() {
+            guard.stalled_steps().min(max_steps)
+        } else {
+            max_steps
+        };
         let _ = events.send(AgentEvent::StepFinished {
-            step: max_steps + 1,
+            step: wrap_steps + 1,
             message_id: message_id.clone(),
         });
         let _ = events.send(AgentEvent::TurnFinished {
             message_id: message_id.clone(),
-            finish_reason: finish_reason.clone().or_else(|| Some("step_limit_wrapup".into())),
+            finish_reason: finish_reason.clone().or_else(|| Some(wrap_reason.into())),
         });
         Ok(TurnOutcome {
             assistant_message_id: message_id,
             text,
             tool_calls: total_tool_calls,
-            steps: max_steps + 1,
+            steps: wrap_steps + 1,
             usage: turn_usage,
-            finish_reason: finish_reason.or_else(|| Some("step_limit_wrapup".into())),
+            finish_reason: finish_reason.or_else(|| Some(wrap_reason.into())),
             // Filled by `run_turn` from whatever is still in the inbox.
             pending_steers: Vec::new(),
         })

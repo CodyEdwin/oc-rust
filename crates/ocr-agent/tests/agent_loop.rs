@@ -936,3 +936,394 @@ async fn unconsumed_steer_is_returned_instead_of_leaking_into_the_next_turn() {
     );
     drop(temp);
 }
+
+/// Live evidence (Cody Reichenbach's cm-research session, 2027-01-01): a turn ran
+/// 68 steps of identical read-only exploration without writing a single visible
+/// word. An identical read-only call must not run again in the same turn; the model
+/// gets a suppression note pushing it to answer instead.
+#[tokio::test]
+async fn repeated_read_only_tool_call_is_suppressed_instead_of_re_executed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                // Steps 0 and 1 ask for the *same* grep; step 2 only runs when the
+                // repeat was suppressed and the model was told to answer.
+                if n < 2 {
+                    sse(&[&tool_call_chunk(
+                        &format!("call_grep_{n}"),
+                        "grep",
+                        r#"{"pattern":"DisableBot","path":"."}"#,
+                    )])
+                } else {
+                    sse(&[&text_chunk("Bots stay enabled; here is the answer.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let workspace = rt.workspace().to_path_buf();
+    std::fs::write(workspace.join("notes.md"), "DisableBot = false\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "do bots get to shoot?",
+            RunOptions::default(),
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+    assert_eq!(outcome.steps, 3);
+    assert_eq!(
+        outcome.tool_calls, 2,
+        "both calls are recorded, but the second one never ran"
+    );
+
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(requests.len(), 3);
+    // The first grep returned real matches; the replay of the same call got the note.
+    let second = requests[2].body["messages"].as_array().unwrap();
+    let tool_results: Vec<&str> = second
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(
+        tool_results
+            .iter()
+            .any(|r| r.contains("already ran in this turn")),
+        "the repeated call must be answered with a suppression note: {tool_results:?}"
+    );
+    assert!(
+        tool_results
+            .iter()
+            .any(|r| r.contains("write your visible answer")),
+        "the note must push the model to answer: {tool_results:?}"
+    );
+    assert_eq!(
+        tool_results.iter().filter(|r| r.contains("notes.md")).count(),
+        1,
+        "the grep must only have been executed once: {tool_results:?}"
+    );
+    drop(temp);
+}
+
+/// A state-changing call clears the read memo, so a legitimate re-read after an
+/// edit is never suppressed.
+#[tokio::test]
+async fn read_after_a_write_runs_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => sse(&[&tool_call_chunk("call_read_1", "read", r#"{"path":"notes.md"}"#)]),
+                    1 => sse(&[&tool_call_chunk(
+                        "call_write_1",
+                        "write",
+                        r#"{"path":"notes.md","content":"changed\n"}"#,
+                    )]),
+                    2 => sse(&[&tool_call_chunk("call_read_2", "read", r#"{"path":"notes.md"}"#)]),
+                    _ => sse(&[&text_chunk("Read it back after the write.")]),
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    std::fs::write(rt.workspace().join("notes.md"), "original\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &mut session,
+        "update notes.md and re-read it",
+        RunOptions::default(),
+        Arc::new(AutoApprover),
+        tx,
+    )
+    .await
+    .unwrap();
+    let _events = drain(rx).await;
+
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    let last = requests.last().unwrap();
+    let tool_results: Vec<&str> = last.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(
+        tool_results.iter().any(|r| r.contains("changed")),
+        "the re-read after the write must see the new content: {tool_results:?}"
+    );
+    assert!(
+        !tool_results
+            .iter()
+            .any(|r| r.contains("already ran in this turn")),
+        "a read after a state change must never be suppressed: {tool_results:?}"
+    );
+    drop(temp);
+}
+
+/// The stall guard: a turn that keeps making silent, non-changing calls must be
+/// forced into a tool-free answer instead of spinning for 68 steps.
+#[tokio::test]
+async fn silent_stall_is_forced_into_a_tool_free_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                if req.body["tools"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                    return sse(&[&text_chunk("Loop guard: here is my answer.")]);
+                }
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                // Every step is a *new* read-only call (so repeat suppression can
+                // never be what stops it) and never produces visible text.
+                sse(&[&tool_call_chunk(
+                    &format!("call_grep_{n}"),
+                    "grep",
+                    &format!(r#"{{"pattern":"needle{n}","path":"."}}"#),
+                )])
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    std::fs::write(rt.workspace().join("notes.md"), "nothing here\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "find the needle",
+            RunOptions {
+                // Far above the stall limit: the loop guard, not the step limit,
+                // must stop this turn.
+                max_steps: Some(200),
+                ..Default::default()
+            },
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+    assert!(
+        outcome.text.contains("Loop guard: here is my answer."),
+        "the forced wrap-up must produce visible text: {}",
+        outcome.text
+    );
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(
+        requests.len(),
+        ocr_agent::guard::STALL_LIMIT + 1,
+        "the loop must stop at the stall limit, not the 200-step budget"
+    );
+    let last = requests.last().unwrap();
+    assert!(
+        last.body["tools"].is_null(),
+        "the wrap-up request must offer no tools"
+    );
+    let system = last.body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("Loop guard tripped"),
+        "the wrap-up must explain why it stopped: {system}"
+    );
+    // The stall reminder was appended to the transcript before the wrap-up.
+    let third = requests[3].body["messages"].as_array().unwrap();
+    let last_message = third.last().unwrap();
+    assert!(
+        last_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("no visible reply yet"),
+        "after a few silent steps the request must carry the stall reminder: {last_message}"
+    );
+    drop(temp);
+}
+
+/// The reminder is ephemeral: it is appended to the outgoing request only and is
+/// never persisted into the session transcript.
+#[tokio::test]
+async fn stall_reminder_is_not_persisted_into_the_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, _captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n < 4 {
+                    sse(&[&tool_call_chunk(
+                        &format!("call_grep_{n}"),
+                        "grep",
+                        &format!(r#"{{"pattern":"needle{n}","path":"."}}"#),
+                    )])
+                } else {
+                    sse(&[&text_chunk("Answered after the reminder.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    std::fs::write(rt.workspace().join("notes.md"), "nothing here\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &mut session,
+        "find the needle",
+        RunOptions::default(),
+        Arc::new(AutoApprover),
+        tx,
+    )
+    .await
+    .unwrap();
+    let _events = drain(rx).await;
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let persisted: String = loaded
+        .messages
+        .iter()
+        .map(|m| m.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !persisted.contains("no visible reply yet"),
+        "the stall reminder must stay ephemeral: {persisted}"
+    );
+    drop(temp);
+}
+
+/// The live cm-research pattern, reproduced: the model re-runs the *same*
+/// read-only `cd … && grep …` shell chain on step after step without writing a
+/// word (evidence: 68 such steps in one turn, 46 of them restating the request).
+/// The guard must suppress the repeat, and the turn must still end with an
+/// answer instead of spinning to the step limit.
+#[tokio::test]
+async fn looping_read_only_shell_chain_is_suppressed_and_answer_arrives() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n < 3 {
+                    // Identical command every step, exactly like the live loop.
+                    sse(&[&tool_call_chunk(
+                        &format!("call_loop_{n}"),
+                        "shell",
+                        r#"{"command":"grep -rn DisableBot . | head -20"}"#,
+                    )])
+                } else {
+                    sse(&[&text_chunk("Yes — bots stay enabled and can shoot.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let workspace = rt.workspace().to_path_buf();
+    std::fs::write(workspace.join("notes.md"), "DisableBot = false\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "do bots get to shoot and kill?",
+            RunOptions::default(),
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+    assert!(
+        outcome.text.contains("bots stay enabled"),
+        "the loop must end in a visible answer: {}",
+        outcome.text
+    );
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(requests.len(), 4, "one real grep, then repeats suppressed");
+    let last = requests.last().unwrap();
+    let tool_results: Vec<&str> = last.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(
+        tool_results.iter().filter(|r| r.contains("notes.md")).count(),
+        1,
+        "the grep chain must only execute once: {tool_results:?}"
+    );
+    assert!(
+        tool_results
+            .iter()
+            .filter(|r| r.contains("already ran in this turn"))
+            .count()
+            >= 1,
+        "the repeated chain must get a suppression note: {tool_results:?}"
+    );
+    drop(temp);
+}

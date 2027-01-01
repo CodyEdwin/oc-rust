@@ -106,7 +106,27 @@ pub fn build_system_prompt(
         agent.allowed_tools().join(", ")
     ));
     prompt.push_str(
-        "Use tools to inspect first, make focused changes, and verify your work. Prefer absolute certainty over guessing.\n",
+        "Use tools to inspect first, make focused changes, and verify your work. Prefer absolute certainty over guessing.\n\n",
+    );
+    // Cody Reichenbach's report (2027-01-01): a cm-research turn ran 68 steps of
+    // read-only exploration without writing one visible word, restating his
+    // question in reasoning on every step. The runtime now suppresses repeats and
+    // stalls out, and the prompt says the invariant up front so the model does not
+    // have to be caught by the guard in the first place. Fixed text, no
+    // interpolation, so it stays prompt-cache stable.
+    prompt.push_str(
+        "## Answer, don't loop\n\
+         A question deserves a plain-text answer in the same turn; do not make the person wait\n\
+         through an unbounded number of silent tool steps first.\n\
+         - Never restate the request as your reasoning on step after step. Restating is not progress.\n\
+         - Never re-run a read-only call (read, grep, glob, list, memory recall, lifecycle status, or a\n\
+           read-only shell command) whose result is already in the transcript above: the runtime\n\
+           suppresses the repeat and returns a note instead of the result.\n\
+         - If the request is a direct question and you already know the answer, answer it now in text.\n\
+         - If you are exploring, do it in a small number of decisive calls and write visible text\n\
+           between them so the person can see what you are doing.\n\
+         - After a few steps with no visible text the runtime appends a reminder; treat it as a stop\n\
+           signal and answer with what you have.\n\n",
     );
 
     if !instructions.is_empty() {
@@ -410,6 +430,16 @@ mod tests {
         assert!(
             prompt.contains("Only an explicit, strictly-worded instruction"),
             "the nudge rule must require a strictly-worded instruction to halt work"
+        );
+        // Cody Reichenbach's loop report: the prompt must say a question gets answered
+        // in the same turn instead of after unbounded silent tool steps.
+        assert!(
+            prompt.contains("## Answer, don't loop"),
+            "the system prompt must carry the answer-don't-loop rule"
+        );
+        assert!(
+            prompt.contains("Never restate the request as your reasoning"),
+            "the loop rule must forbid restating the request"
         );
         assert!(prompt.contains("<context key=\"ocr-memory\">Pinned: Rust-only tooling</context>"));
         assert!(prompt.contains("### AGENTS.md"));
