@@ -56,6 +56,42 @@ fn lifecycle_task_glyph(status: &str, body: Style, dim: Style) -> (&'static str,
     }
 }
 
+/// Build one section heading: the label, then a dim rule filling the width.
+///
+/// Every section in the panel uses this so the headings line up as a column of
+/// labels on a column of rules (Cody Reichenbach's "consistent section headings
+/// and dividers"). The rule is computed from display width so a heading never
+/// overflows the panel and leaves the layout ragged.
+fn section_heading(label: &str, width: usize) -> Line<'static> {
+    let style = Style::default().fg(pal().muted).add_modifier(Modifier::BOLD);
+    let used = label.chars().count();
+    // One space between the label and the rule, and the rule never wraps onto a
+    // second row: a panel narrower than the label simply shows the label.
+    let rule = width.saturating_sub(used + 1);
+    if rule == 0 {
+        return Line::from(Span::styled(truncate(label, width), style));
+    }
+    Line::from(vec![
+        Span::styled(label.to_string(), style),
+        Span::styled(
+            format!(" {}", "─".repeat(rule)),
+            Style::default().fg(pal().border),
+        ),
+    ])
+}
+
+/// Widest lifecycle task id in the list, clamped so one long id cannot flatten
+/// every title beside it.
+fn task_id_width(tasks: &[LifecycleTaskRow]) -> usize {
+    tasks
+        .iter()
+        .take(MAX_LIFECYCLE_TASKS)
+        .map(|task| task.id.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(2, 5)
+}
+
 /// One clickable row in the rendered panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelHit {
@@ -330,7 +366,6 @@ impl PanelCache {
         // Rows whose full text did not fit the width: kept so a hovered row can
         // be re-windowed (horizontal marquee) without rebuilding anything.
         let mut clipped: Vec<ClippedRow> = Vec::new();
-        let heading = Style::default().fg(pal().muted).add_modifier(Modifier::BOLD);
         let body = Style::default().fg(pal().muted);
         let dim = Style::default().fg(pal().muted_dim);
 
@@ -343,7 +378,7 @@ impl PanelCache {
         }
         lines.push(Line::from(Span::styled(input.short_id.clone(), dim)));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("SESSION", heading)));
+        lines.push(section_heading("SESSION", width));
         lines.push(Line::from(Span::styled(
             format!("{} messages · {} tokens", input.messages, input.tokens),
             body,
@@ -352,7 +387,7 @@ impl PanelCache {
         // --- todos ----------------------------------------------------------
         if !input.todos.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("TODOS", heading)));
+            lines.push(section_heading("TODOS", width));
             for todo in input.todos.iter().take(MAX_TODOS) {
                 let style = if todo.is_done() { dim } else { body };
                 let full = format!("{} {}", todo.glyph(), todo.content);
@@ -381,16 +416,29 @@ impl PanelCache {
         // compact "t1 ▸ title" lines with a status glyph.
         if let Some(run) = &input.lifecycle {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "LIFECYCLE · {} · {}/{} open",
-                    run.phase, run.open_tasks, run.total_tasks
+            // Phase first (that is what tells Cody Reichenbach where the run is),
+            // then the done/total counter so the rule line carries the progress
+            // instead of a separate row.
+            lines.push(section_heading(
+                &format!(
+                    "LIFECYCLE · {} · {}/{}",
+                    run.phase,
+                    run.total_tasks.saturating_sub(run.open_tasks),
+                    run.total_tasks
                 ),
-                heading,
-            )));
+                width,
+            ));
+            // Pad the id column to the widest id in this view so the titles start
+            // on one vertical line and the rows scan as a table.
+            let id_width = task_id_width(&run.tasks);
             for task in run.tasks.iter().take(MAX_LIFECYCLE_TASKS) {
                 let (glyph, style) = lifecycle_task_glyph(&task.status, body, dim);
-                let full = format!("{glyph} {} {}", task.id, task.title);
+                let full = format!(
+                    "{glyph} {:<id_width$} {}",
+                    task.id,
+                    task.title,
+                    id_width = id_width
+                );
                 let row = lines.len();
                 if full.chars().count() > width {
                     clipped.push(ClippedRow {
@@ -410,14 +458,14 @@ impl PanelCache {
         // --- live tool tree -------------------------------------------------
         if !input.tools.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
+            lines.push(section_heading(
                 if input.running {
                     "TOOLS · running"
                 } else {
                     "TOOLS"
                 },
-                heading,
-            )));
+                width,
+            ));
             for tool in input.tools.iter().rev().take(MAX_TOOLS) {
                 let glyph = tool_icon(&tool.name);
                 let status = if tool.is_error {
@@ -459,17 +507,35 @@ impl PanelCache {
 
         // --- usage meter ----------------------------------------------------
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("USAGE", heading)));
+        lines.push(section_heading("USAGE", width));
         if input.usage.is_empty() {
             lines.push(Line::from(Span::styled("(no account usage yet)", dim)));
         } else {
             for meter in input.usage.iter().take(3) {
-                let bar_width = width.saturating_sub(meter.window.chars().count() + 7).max(4);
+                // The meter is a table row too: an eight-column label, the bar,
+                // then a right-aligned percentage. The bar takes whatever the
+                // other two columns leave over so the row always fits the panel
+                // — the old fixed floor of four cells could overflow a narrow
+                // panel and wrap the whole layout.
+                let percent = format!("{:>3.0}%", meter.percent.clamp(0.0, 100.0));
+                let label_width = meter.window.chars().count().max(8).min(width);
+                let bar_width = width.saturating_sub(label_width + percent.chars().count() + 2);
+                if bar_width == 0 {
+                    lines.push(Line::from(Span::styled(
+                        truncate(&format!("{} {percent}", meter.window), width),
+                        body,
+                    )));
+                    continue;
+                }
                 let filled = ((meter.percent.clamp(0.0, 100.0) / 100.0) * bar_width as f64).round() as usize;
                 let bar: String =
                     "█".repeat(filled.min(bar_width)) + &"░".repeat(bar_width.saturating_sub(filled));
                 lines.push(Line::from(Span::styled(
-                    format!("{:<8}{bar} {:>3.0}%", meter.window, meter.percent),
+                    format!(
+                        "{:<label_width$}{bar} {percent}",
+                        meter.window,
+                        label_width = label_width
+                    ),
                     body,
                 )));
             }
@@ -477,7 +543,7 @@ impl PanelCache {
 
         // --- memory ---------------------------------------------------------
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("MEMORY", heading)));
+        lines.push(section_heading("MEMORY", width));
         if input.memory.is_empty() {
             lines.push(Line::from(Span::styled("(loading)", dim)));
         } else {
@@ -730,8 +796,8 @@ mod tests {
             "the run's phase is in the header: {rendered}"
         );
         assert!(
-            rendered.contains("2/3 open"),
-            "open/total counts are shown: {rendered}"
+            rendered.contains("1/3"),
+            "done/total counts are shown on the rule: {rendered}"
         );
         for id in ["t1", "t2", "t3"] {
             assert!(rendered.contains(id), "task {id} is listed: {rendered}");
@@ -740,6 +806,73 @@ mod tests {
             rendered.contains("Terminal window title"),
             "task titles are truncated to the panel, not dropped: {rendered}"
         );
+    }
+
+    /// The lifecycle rows are a table: the id column is padded to the widest id
+    /// so every title starts on the same column, and the status glyph leads.
+    #[test]
+    fn lifecycle_rows_align_their_id_column() {
+        let mut panel = input();
+        panel.lifecycle = Some(LifecycleView {
+            phase: "build".into(),
+            status: "active".into(),
+            open_tasks: 2,
+            total_tasks: 3,
+            tasks: vec![
+                LifecycleTaskRow {
+                    id: "t1".into(),
+                    title: "first".into(),
+                    status: "done".into(),
+                },
+                LifecycleTaskRow {
+                    id: "t10".into(),
+                    title: "tenth".into(),
+                    status: "todo".into(),
+                },
+            ],
+        });
+        let mut cache = PanelCache::new();
+        let rendered = text(cache.lines(1, 40, &panel));
+        // "✔ t1  first" and "· t10 tenth": the title column starts at the same
+        // offset because the id is padded to the widest id (`t10`, 3 chars).
+        assert!(rendered.contains("✔ t1  first"), "{rendered}");
+        assert!(rendered.contains("· t10 tenth"), "{rendered}");
+        let title_columns: Vec<usize> = ["first", "tenth"]
+            .iter()
+            .map(|title| {
+                let line = rendered
+                    .lines()
+                    .find(|line| line.ends_with(title))
+                    .expect("title row rendered");
+                // Character offset, not byte offset: the status glyph is
+                // multi-byte, so `find` would compare apples to oranges.
+                line[..line.find(title).expect("title in row")].chars().count()
+            })
+            .collect();
+        assert_eq!(
+            title_columns[0], title_columns[1],
+            "titles start on one column: {rendered}"
+        );
+    }
+
+    /// Every section heading is a label followed by a dim rule that fills the
+    /// panel, so the headings line up as one column of rules.
+    #[test]
+    fn every_section_heading_carries_a_rule_to_the_panel_edge() {
+        let mut cache = PanelCache::new();
+        let rendered = text(cache.lines(1, 34, &input()));
+        for label in ["SESSION", "TODOS", "LIFECYCLE", "TOOLS", "USAGE", "MEMORY"] {
+            let line = rendered
+                .lines()
+                .find(|line| line.starts_with(label))
+                .unwrap_or_else(|| panic!("{label} heading rendered: {rendered}"));
+            assert!(line.contains('─'), "{label} heading carries a rule: {line:?}");
+            assert_eq!(
+                line.chars().count(),
+                34,
+                "{label} heading fills the panel width: {line:?}"
+            );
+        }
     }
 
     #[test]
