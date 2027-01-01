@@ -1046,6 +1046,7 @@ dependencies = [
  "futures-util",
  "ocr-auth",
  "ocr-config",
+ "ocr-lifecycle",
  "ocr-memory",
  "ocr-provider",
  "ocr-session",

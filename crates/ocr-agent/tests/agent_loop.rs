@@ -1311,6 +1311,163 @@ async fn a_drifted_reply_is_nudged_back_within_the_same_turn() {
     drop(temp);
 }
 
+/// Cody Reichenbach's rule: while a lifecycle run is active he must never have to
+/// type "continue". When the model ends a turn with prose only and the run still
+/// has open tasks, the runtime itself appends a real user message and keeps going.
+#[tokio::test]
+async fn active_lifecycle_run_auto_continues_without_a_continue_from_cody() {
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    // 1: the model stops and hands control back, which is exactly
+                    // what Cody Reichenbach must never have to notice.
+                    0 => sse(&[&text_chunk("I have finished step one; shall I continue?")]),
+                    // 2: nudged by the runtime, it does real work and closes the
+                    // only open task.
+                    1 => sse(&[
+                        &tool_call_chunk(
+                            "call_lc_1",
+                            "lifecycle",
+                            r#"{"action":"task","id":"t1","status":"done","detail":"done by the loop"}"#,
+                        ),
+                        "[DONE]",
+                    ]),
+                    // 3: nothing is open any more, so this prose ends the turn.
+                    _ => sse(&[&text_chunk("Continued on my own and finished the run.")]),
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let workspace = rt.workspace().to_path_buf();
+    // A live run: active, in Build, with one open task and no run pointer beyond
+    // the `current` file the CLI always writes.
+    let run_dir = workspace.join(".ocr/lifecycle/runs/lc-20270101120000-7");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(
+        run_dir.join("state.json"),
+        json!({
+            "id": "lc-20270101120000-7",
+            "title": "Auto-continue run",
+            "goal": "Never make Cody type continue",
+            "target": "released",
+            "autonomy": "autopilot",
+            "status": "active",
+            "phase": "build",
+            "created_at": 1_700_000_000u64,
+            "updated_at": 1_700_000_100u64,
+            "criteria": [],
+            "tasks": [{"id": "t1", "title": "open task", "status": "todo"}],
+            "evidence": [],
+            "decisions": [],
+            "findings": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(workspace.join(".ocr/lifecycle/current"), "lc-20270101120000-7\n").unwrap();
+
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "work the run",
+            RunOptions::default(),
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let events = drain(rx).await;
+    assert!(
+        outcome.text.contains("Continued on my own"),
+        "the second reply must be the one returned: {}",
+        outcome.text
+    );
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(
+        requests.len(),
+        3,
+        "the runtime must carry on by itself after the prose-only step, then stop once the task closed"
+    );
+    let tail = serde_json::to_string(&requests[1].body["messages"]).unwrap();
+    assert!(
+        tail.contains("lifecycle run for this workspace is still ACTIVE"),
+        "the auto-continue prompt must reach the model as a user message: {tail}"
+    );
+    let after_close = serde_json::to_string(&requests[2].body["messages"]).unwrap();
+    assert_eq!(
+        after_close
+            .matches("lifecycle run for this workspace is still ACTIVE")
+            .count(),
+        1,
+        "the continuation is injected once; once the task is closed nothing is open to nudge: {after_close}"
+    );
+    // The nudged work really landed: the loop's own tool call closed the task.
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join(".ocr/lifecycle/runs/lc-20270101120000-7/state.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        state["tasks"][0]["status"], "done",
+        "the nudged step must have updated the real run state: {state}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::UserSteered { text, .. } if text.contains("lifecycle run for this workspace is still ACTIVE")
+        )),
+        "the TUI must be told a continuation was injected: {events:?}"
+    );
+    // A real message, so a restart mid-run keeps the same transcript.
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let persisted: String = loaded
+        .messages
+        .iter()
+        .map(|m| m.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        persisted.contains("lifecycle run for this workspace is still ACTIVE"),
+        "the continuation must be persisted, not ephemeral: {persisted}"
+    );
+    drop(temp);
+}
+
+/// The mirror rule: a `blocked` run (only Cody Reichenbach can answer) and a
+/// finished run with nothing open must hand control straight back.
+#[test]
+fn auto_continue_only_fires_for_an_active_run_with_open_work() {
+    use ocr_agent::guard::{
+        lifecycle_continue_prompt, LIFECYCLE_CONTINUE_CRITERIA, LIFECYCLE_CONTINUE_TASKS,
+    };
+    assert_eq!(
+        lifecycle_continue_prompt(true, false, 3, 0),
+        Some(LIFECYCLE_CONTINUE_TASKS)
+    );
+    assert_eq!(
+        lifecycle_continue_prompt(true, false, 0, 2),
+        Some(LIFECYCLE_CONTINUE_CRITERIA)
+    );
+    assert_eq!(lifecycle_continue_prompt(false, false, 3, 2), None);
+    assert_eq!(lifecycle_continue_prompt(true, true, 3, 2), None);
+    assert_eq!(lifecycle_continue_prompt(true, false, 0, 0), None);
+}
+
 /// The live cm-research pattern, reproduced: the model re-runs the *same*
 /// read-only `cd … && grep …` shell chain on step after step without writing a
 /// word (evidence: 68 such steps in one turn, 46 of them restating the request).

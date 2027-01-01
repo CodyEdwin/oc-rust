@@ -261,6 +261,66 @@ impl TurnGuard {
     }
 }
 
+/// Most auto-continuations one user turn may chain before the loop hands back.
+///
+/// A lifecycle run has dozens of tasks and each one can take several tool steps;
+/// a hard stop at one would defeat the point. The cap exists only so a run that
+/// cannot progress (an exhausted budget, a model that keeps answering without
+/// acting, a gate that will not open) hands control back instead of spinning
+/// forever. Cody Reichenbach's rule: he never wants to type "continue" while a
+/// run is open, so the cap is generous and stays in the thousands of steps, not
+/// thousands of turns.
+pub const MAX_AUTO_CONTINUATIONS: usize = 24;
+
+/// The continuation prompt injected when a turn ends while the lifecycle run is
+/// still active.
+///
+/// Two fixed variants (one for open tasks, one for criteria-only) instead of a
+/// dynamic string: the transcript prefix above the tail stays byte-identical, so
+/// the provider's prompt cache is not invalidated by counters. The run's real
+/// state is already in the memory digest the system prompt carries.
+pub const LIFECYCLE_CONTINUE_TASKS: &str = "\
+## Runtime check: lifecycle run still open (ocr)
+The previous step ended without a tool call, but the lifecycle run for this workspace is still ACTIVE with open tasks.
+Cody Reichenbach must never have to type \"continue\". Do not hand control back and do not ask whether to proceed.
+- Read the run state (lifecycle status) if you need the exact next item.
+- Work the next open task now: make the tool calls that change the workspace, then record the result.
+- Only end this turn when the run is done, blocked on Cody Reichenbach, or every task and criterion is recorded.
+";
+
+/// Continuation prompt for a run whose tasks are all done but whose criteria are
+/// still open (verify / release / operate work).
+pub const LIFECYCLE_CONTINUE_CRITERIA: &str = "\
+## Runtime check: lifecycle criteria still open (ocr)
+The previous step ended without a tool call, but the lifecycle run for this workspace is still ACTIVE with open acceptance criteria.
+Cody Reichenbach must never have to type \"continue\". Do not hand control back and do not ask whether to proceed.
+- Record the evidence the open criteria need (run the checks, do not claim them).
+- Advance the phase only when its gate passes.
+";
+
+/// Round-robin guard against one run spanning the session's remaining budget.
+///
+/// Returns the fixed continuation prompt for a run that is still active with
+/// open work, or `None` when the run is done, blocked, or has nothing left to
+/// do. Kept as a free function so both the loop and its tests use one rule.
+pub fn lifecycle_continue_prompt(
+    active: bool,
+    blocked: bool,
+    open_tasks: usize,
+    open_criteria: usize,
+) -> Option<&'static str> {
+    if !active || blocked {
+        return None;
+    }
+    if open_tasks > 0 {
+        return Some(LIFECYCLE_CONTINUE_TASKS);
+    }
+    if open_criteria > 0 {
+        return Some(LIFECYCLE_CONTINUE_CRITERIA);
+    }
+    None
+}
+
 /// Canonical key for a **deterministically read-only** call, or `None` when the
 /// call can change the workspace or observe live state that moves on its own.
 ///

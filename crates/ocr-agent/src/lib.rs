@@ -665,6 +665,9 @@ impl AgentRuntime {
         // wrap-up when the turn stops making progress (see `crate::guard`).
         let mut guard = guard::TurnGuard::new();
         let mut forced_wrap_up_reason: Option<String> = None;
+        // How many times this turn has already auto-continued because an active
+        // lifecycle run still had open work (see `lifecycle_continuation`).
+        let mut continuations = 0usize;
 
         for step in 0..max_steps {
             // Drain any steering prompts submitted while the previous step was streaming.
@@ -846,6 +849,45 @@ impl AgentRuntime {
             }
 
             if calls.is_empty() {
+                // End of this turn — unless an active lifecycle run still has open
+                // work, in which case the loop continues by itself (Cody
+                // Reichenbach's rule: he must never have to type "continue").
+                // The probe is a single read of one small JSON file, so it only
+                // runs here, at the point where the turn would otherwise hand
+                // control back — never per step and never per frame.
+                if continuations < guard::MAX_AUTO_CONTINUATIONS {
+                    if let Some(continuation) = self.lifecycle_continuation() {
+                        continuations += 1;
+                        // The assistant's "I'm done for now" prose still belongs in
+                        // the transcript (it is what the model actually said), but
+                        // it is not the end of the turn.
+                        let mut assistant =
+                            Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
+                        if !reasoning.is_empty() {
+                            assistant.parts.push(Part::reasoning(reasoning.clone()));
+                        }
+                        if !text.is_empty() {
+                            assistant.parts.push(Part::text(text.clone()));
+                        }
+                        assistant.usage = stream_usage;
+                        self.session_store.append_message(session, assistant)?;
+                        // A real user message, not an ephemeral tail reminder: like
+                        // OpenCode's auto-continue, the model must see that the loop
+                        // is carrying on, and the transcript must stay valid if the
+                        // process restarts mid-run.
+                        let nudge = Message::user(continuation);
+                        let nudge_id = nudge.id.clone();
+                        self.session_store.append_message(session, nudge)?;
+                        let _ = events.send(AgentEvent::UserSteered {
+                            message_id: nudge_id,
+                            text: continuation.to_string(),
+                        });
+                        // The nudge is a fresh instruction, so the stall counters
+                        // measured against the previous request are stale.
+                        guard = guard::TurnGuard::new();
+                        continue;
+                    }
+                }
                 // Final answer for this turn.
                 let mut assistant = Message::assistant(Some(model.id.clone()), Some(model.provider.clone()));
                 if !reasoning.is_empty() {
@@ -1123,9 +1165,34 @@ impl AgentRuntime {
             steps: wrap_steps + 1,
             usage: turn_usage,
             finish_reason: finish_reason.or_else(|| Some(wrap_reason.into())),
-            // Filled by `run_turn` from whatever is still in the inbox.
             pending_steers: Vec::new(),
         })
+    }
+
+    /// Continuation prompt for an active lifecycle run that still has open work.
+    ///
+    /// This is the mechanism behind Cody Reichenbach's rule that he must never
+    /// type "continue": when the model ends a turn with no tool calls while a run
+    /// for this workspace is still `active` and unfinished, the loop carries on
+    /// by itself. Read once per would-be turn end from the small on-disk state.
+    ///
+    /// Returns `None` when there is no run, the run is blocked (only Cody
+    /// Reichenbach can answer, so handing control back is correct), or every
+    /// task and criterion is already recorded.
+    fn lifecycle_continuation(&self) -> Option<&'static str> {
+        let state = ocr_lifecycle::Lifecycle::new(&self.workspace)
+            .current()
+            .ok()
+            .flatten()?;
+        // The guard only fires for a run that is still `active`: a `done` run is
+        // finished, and a `blocked` run is waiting on Cody Reichenbach, so both
+        // must hand control back.
+        guard::lifecycle_continue_prompt(
+            state.status == "active",
+            state.status == "blocked",
+            state.open_tasks(),
+            state.open_criteria(),
+        )
     }
 }
 
