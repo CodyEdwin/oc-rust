@@ -8,6 +8,20 @@ All notable changes to `ocr` are documented here. The format follows
 
 ### Added
 
+- **The side panel shows the live lifecycle run.** The panel now renders a
+  `LIFECYCLE` section — phase, `open/total` counts and compact `t1 ▸ title`
+  rows with status glyphs, capped at twelve with a `+N more` marker. `ocr-tui`
+  reads `<workspace>/.ocr/lifecycle` at most once a second from the 80 ms
+  ticker and bumps `panel_version` only when the snapshot actually changed, so
+  the redraw path never touches the disk (`panel_input` no longer re-reads it
+  per frame).
+- **Hover marquee for rows that cannot fit.** A clipped panel row used to be
+  truncated, so a long task title was unreadable. `PanelCache` now keeps the
+  untruncated text of every clipped row, and while the mouse hovers one of
+  them the row scrolls sideways one column per 200 ms tick (with a short pause
+  at the start of each pass) and resets when the pointer leaves or moves to
+  another row. Only the hovered row is re-windowed from the cached text — no
+  rebuild, no input re-gather.
 - **`cargo xtask release` cuts a release in one Rust command.** `release
   [--bump minor|patch] [--dry-run] [--skip-artifact]` refuses a dirty tree, a
   missing or empty `[Unreleased]`, bumps `Cargo.toml` and rolls `CHANGELOG.md`
