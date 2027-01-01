@@ -177,6 +177,34 @@ pub static THEMES: &[Theme] = &[
             0xeb6f92, 0x403d52,
         ]),
     },
+    // --- the three Cody Reichenbach asked for by name -------------------------
+    //
+    // Black canvas with a purple accent: the default-feeling dark look, so the
+    // purple reads as the brand colour rather than as one hue among many.
+    Theme {
+        name: "blackpurple",
+        palette: palette([
+            0x000000, 0x0a0a0f, 0x14141f, 0xf2f2f7, 0x9b9bb4, 0x6b6b85, 0xa855f7, 0xf0b429, 0x4ade80,
+            0xf87171, 0x2a2a3a,
+        ]),
+    },
+    // Pure green on black: every colour is #00ff00 or a dim of it, so the whole
+    // terminal is one phosphor hue the way a monochrome CRT was.
+    Theme {
+        name: "green",
+        palette: palette([
+            0x000000, 0x001100, 0x002200, 0x00ff00, 0x00cc00, 0x007700, 0x00ff00, 0x88ff88, 0x00ff00,
+            0xff5500, 0x005500,
+        ]),
+    },
+    // Pure magenta on black, the same treatment in #ff00ff.
+    Theme {
+        name: "magenta",
+        palette: palette([
+            0x000000, 0x110011, 0x220022, 0xff00ff, 0xcc00cc, 0x770077, 0xff00ff, 0xff88ff, 0x00ffcc,
+            0xff4444, 0x550055,
+        ]),
+    },
 ];
 
 thread_local! {
@@ -205,6 +233,9 @@ pub fn find_theme(name: &str) -> Option<(usize, &'static Theme)> {
         "one-dark" => "monokai",
         "one-dark-pro" => "monokai",
         "opencode-dark" | "ocr" | "default" => "opencode",
+        "black-purple" | "black_purple" | "black+purple" | "purple" | "blackpurple" => "blackpurple",
+        "green-on-black" | "phosphor" | "00ff00" => "green",
+        "magenta-on-black" | "ff00ff" => "magenta",
         other => other,
     };
     THEMES
@@ -251,6 +282,31 @@ mod tests {
         assert_eq!(find_theme("rose-pine").unwrap().1.name, "rosepine");
         assert!(find_theme("not-a-theme").is_none());
         assert!(theme_names().len() >= 10);
+    }
+
+    #[test]
+    fn the_three_requested_themes_exist_with_their_signature_colors() {
+        // Cody Reichenbach asked for these three by name: a black + purple
+        // default-feeling theme, a pure #00ff00 one and a pure #ff00ff one.
+        let (_, purple) = find_theme("blackpurple").expect("blackpurple theme");
+        assert_eq!(purple.palette.bg, hex(0x000000), "black canvas");
+        assert_eq!(purple.palette.accent, hex(0xa855f7), "purple accent");
+
+        let (_, green) = find_theme("green").expect("green theme");
+        assert_eq!(green.palette.bg, hex(0x000000));
+        assert_eq!(green.palette.accent, hex(0x00ff00), "pure green accent");
+        assert_eq!(green.palette.text, hex(0x00ff00), "green text");
+
+        let (_, magenta) = find_theme("magenta").expect("magenta theme");
+        assert_eq!(magenta.palette.bg, hex(0x000000));
+        assert_eq!(magenta.palette.accent, hex(0xff00ff), "pure magenta accent");
+        assert_eq!(magenta.palette.text, hex(0xff00ff), "magenta text");
+
+        // Friendly spellings resolve to the same entries.
+        assert_eq!(find_theme("purple").unwrap().1.name, "blackpurple");
+        assert_eq!(find_theme("black-purple").unwrap().1.name, "blackpurple");
+        assert_eq!(find_theme("00ff00").unwrap().1.name, "green");
+        assert_eq!(find_theme("ff00ff").unwrap().1.name, "magenta");
     }
 
     #[test]
