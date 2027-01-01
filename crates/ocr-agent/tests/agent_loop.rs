@@ -645,6 +645,15 @@ async fn explicit_deny_rule_beats_autopilot_and_step_limit_wraps_up_without_tool
 
 #[tokio::test]
 async fn missing_go_login_surfaces_actionable_error_before_any_model_call() {
+    // Clear any ambient key so the test proves the *unauthenticated* path even
+    // when the developer's shell exports OPENCODE_API_KEY.
+    let saved: Vec<(&str, Option<String>)> = ["OCR_API_KEY", "OPENCODE_API_KEY"]
+        .into_iter()
+        .map(|name| (name, std::env::var(name).ok()))
+        .collect();
+    for (name, _) in &saved {
+        std::env::remove_var(name);
+    }
     let (server, _captured) = mock_go(Arc::new(|req| match req.path.as_str() {
         "/v1/models" => models_response(),
         _ => (500, "application/json".into(), "{}".into()),
@@ -685,6 +694,12 @@ async fn missing_go_login_surfaces_actionable_error_before_any_model_call() {
         .unwrap_err();
     let message = err.to_string();
     assert!(message.contains("ocr auth login opencode"), "{message}");
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
     // Give any background server task a moment; no panic expected.
     tokio::time::sleep(Duration::from_millis(1)).await;
 }

@@ -353,6 +353,15 @@ async fn gemini_streams_text_thoughts_and_function_call() {
 
 #[tokio::test]
 async fn retries_transient_status_before_streaming_and_reports_errors() {
+    // The unauthenticated half of this test must not pick up a developer's
+    // ambient OPENCODE_API_KEY (it would never reach the "not connected" error).
+    let saved: Vec<(&str, Option<String>)> = ["OCR_API_KEY", "OPENCODE_API_KEY"]
+        .into_iter()
+        .map(|name| (name, std::env::var(name).ok()))
+        .collect();
+    for (name, _) in &saved {
+        std::env::remove_var(name);
+    }
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_handler = attempts.clone();
     let (base, captured) = server(Arc::new(move |_req| {
@@ -411,4 +420,10 @@ async fn retries_transient_status_before_streaming_and_reports_errors() {
         .unwrap()
         .to_string();
     assert!(err.contains("ocr auth login opencode"), "{err}");
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
 }

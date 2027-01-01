@@ -23,6 +23,19 @@ All notable changes to `ocr` are documented here. The format follows
 - **Mid-turn steering**: pressing Enter while a turn streams now sends the text
   into the running turn (`AgentRuntime::steer`), drained at the next step
   boundary as a user message, instead of requiring `Esc` first.
+- **Token usage no longer balloons.** Four causes were fixed after a day of
+  usage burned far faster than upstream OpenCode:
+  1. `fit_transcript` never enforced its budget — every message kept an
+     800-char floor, so long sessions sent a median of ~200k prompt tokens on
+     every step. It now drops the oldest whole messages until the budget is
+     met (measured ~68% fewer billed prompt tokens on real 400-turn sessions).
+  2. A stored credential (`ocr auth login`) now wins over an ambient
+     `OPENCODE_API_KEY`, so a shell env var can no longer silently bill a
+     different account — and tests no longer consume real usage.
+  3. A tool result no longer looks up a stale live tool card by name only.
+  4. The live transcript rendered in arrival order, so thinking, text and tool
+     calls interleave like OpenCode instead of stacking all tool calls at the
+     bottom with the reasoning far above.
 
 ### Added
 

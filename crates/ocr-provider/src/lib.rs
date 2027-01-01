@@ -219,6 +219,18 @@ impl ProviderClient {
             });
         }
         if provider == "opencode-go" {
+            // Precedence: an explicitly stored credential (the result of
+            // `ocr auth login opencode`) always wins over an ambient
+            // `OPENCODE_API_KEY`. Otherwise a stray env var in the shell would
+            // silently bill a different account than the signed-in one — and
+            // tests that store a credential would hit a real account.
+            let mut store = self.auth.lock().await;
+            match store.resolve_token(&self.http, "opencode").await {
+                Ok(resolved) => return Ok(from_resolved(resolved)),
+                Err(AuthError::NotLoggedIn(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            // No stored credential: fall back to the env key.
             if let Some(key) = env_key(provider) {
                 return Ok(AuthMaterial {
                     token: key,
@@ -226,16 +238,17 @@ impl ProviderClient {
                     oauth: false,
                 });
             }
-            let mut store = self.auth.lock().await;
-            return match store.resolve_token(&self.http, "opencode").await {
-                Ok(resolved) => Ok(from_resolved(resolved)),
-                Err(AuthError::NotLoggedIn(_)) => Err(ProviderError::NotAuthenticated(
-                    "OpenCode Go is not connected. Run `ocr auth login opencode` to use your Go subscription, or set OPENCODE_API_KEY."
-                        .to_string(),
-                )),
-                Err(error) => Err(error.into()),
-            };
+            return Err(ProviderError::NotAuthenticated(
+                "OpenCode Go is not connected. Run `ocr auth login opencode` to use your Go subscription, or set OPENCODE_API_KEY."
+                    .to_string(),
+            ));
         }
+        // Stored credential first (same precedence as the Go branch), env key as fallback.
+        let mut store = self.auth.lock().await;
+        if let Ok(resolved) = store.resolve_token(&self.http, provider).await {
+            return Ok(from_resolved(resolved));
+        }
+        drop(store);
         if let Some(key) = env_key(provider) {
             return Ok(AuthMaterial {
                 token: key,
@@ -243,14 +256,9 @@ impl ProviderClient {
                 oauth: false,
             });
         }
-        let mut store = self.auth.lock().await;
-        match store.resolve_token(&self.http, provider).await {
-            Ok(resolved) => Ok(from_resolved(resolved)),
-            Err(AuthError::NotLoggedIn(_)) => Err(ProviderError::NotAuthenticated(format!(
-                "provider `{provider}` is not authenticated; set its API key env var, add provider.{provider}.apiKey, or run `ocr auth login {provider} --key`"
-            ))),
-            Err(error) => Err(error.into()),
-        }
+        Err(ProviderError::NotAuthenticated(format!(
+            "provider `{provider}` is not authenticated; set its API key env var, add provider.{provider}.apiKey, or run `ocr auth login {provider} --key`"
+        )))
     }
 
     fn endpoint(&self, model: &Model) -> String {

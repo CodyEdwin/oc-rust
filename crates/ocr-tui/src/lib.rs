@@ -325,18 +325,86 @@ struct ToolView {
 }
 
 struct LiveAssistant {
-    text: String,
-    reasoning: String,
-    tools: Vec<ToolView>,
+    /// Ordered parts exactly as they arrive, like OpenCode's transcript: each
+    /// reasoning block, assistant text and tool call stays in arrival order so a
+    /// multi-step turn reads thinking -> text -> tool -> thinking -> tool instead
+    /// of bucketing every tool call at the bottom.
+    parts: Vec<LivePart>,
+    /// Tool calls in arrival order; `LivePart::Tool` indexes into this list.
+    tool_store: Vec<ToolView>,
+}
+
+/// One ordered piece of a live assistant turn.
+enum LivePart {
+    /// Assistant reasoning / thinking block.
+    Reasoning(String),
+    /// Visible assistant text.
+    Text(String),
+    /// Index into `LiveAssistant::tool_store`.
+    Tool(usize),
 }
 
 impl LiveAssistant {
     fn new() -> Self {
         Self {
-            text: String::new(),
-            reasoning: String::new(),
-            tools: Vec::new(),
+            parts: Vec::new(),
+            tool_store: Vec::new(),
         }
+    }
+
+    /// Append a text delta to the trailing text segment (or start a new one).
+    fn push_text(&mut self, delta: &str) {
+        if let Some(LivePart::Text(text)) = self.parts.last_mut() {
+            text.push_str(delta);
+        } else {
+            self.parts.push(LivePart::Text(delta.to_string()));
+        }
+    }
+
+    /// Append a reasoning delta to the trailing reasoning segment (or start one).
+    fn push_reasoning(&mut self, delta: &str) {
+        if let Some(LivePart::Reasoning(text)) = self.parts.last_mut() {
+            text.push_str(delta);
+        } else {
+            self.parts.push(LivePart::Reasoning(delta.to_string()));
+        }
+    }
+
+    /// Record a tool call in arrival order and point a new segment at it.
+    fn push_tool(&mut self, tool: ToolView) {
+        self.tool_store.push(tool);
+        let index = self.tool_store.len() - 1;
+        self.parts.push(LivePart::Tool(index));
+    }
+
+    /// All tool calls seen so far, in arrival order.
+    fn tools(&self) -> &[ToolView] {
+        &self.tool_store
+    }
+
+    /// Update a tool call's result by call id, falling back to the most recent
+    /// matching tool name when a provider omits or rewrites the call id.
+    fn finish_tool(&mut self, call_id: &str, name: &str, output: String, is_error: bool) {
+        let found = self
+            .tool_store
+            .iter()
+            .rposition(|tool| tool.call_id == call_id)
+            .or_else(|| {
+                self.tool_store
+                    .iter()
+                    .rposition(|tool| !tool.done && tool.name == name)
+            });
+        if let Some(index) = found {
+            let tool = &mut self.tool_store[index];
+            tool.output = Some(output);
+            tool.is_error = is_error;
+            tool.done = true;
+        }
+    }
+
+    /// True when nothing has streamed yet (the "thinking…" placeholder case).
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty() && self.tool_store.is_empty()
     }
 }
 
@@ -1903,10 +1971,10 @@ impl App {
     fn on_agent_event(&mut self, event: AgentEvent) {
         let Some(live) = self.live.as_mut() else { return };
         match event {
-            AgentEvent::TextDelta(delta) => live.text.push_str(&delta),
-            AgentEvent::ReasoningDelta(delta) => live.reasoning.push_str(&delta),
+            AgentEvent::TextDelta(delta) => live.push_text(&delta),
+            AgentEvent::ReasoningDelta(delta) => live.push_reasoning(&delta),
             AgentEvent::ToolStart { call_id, name, input } => {
-                live.tools.push(ToolView {
+                live.push_tool(ToolView {
                     call_id,
                     name,
                     input,
@@ -1921,16 +1989,7 @@ impl App {
                 output,
                 is_error,
             } => {
-                if let Some(tool) = live
-                    .tools
-                    .iter_mut()
-                    .rev()
-                    .find(|t| t.call_id == call_id || t.name == name)
-                {
-                    tool.output = Some(output);
-                    tool.is_error = is_error;
-                    tool.done = true;
-                }
+                live.finish_tool(&call_id, &name, output, is_error);
             }
             AgentEvent::Usage(usage) => self.turn_usage = Some(usage),
             // The steered prompt is already shown optimistically; the persisted user message
@@ -2478,7 +2537,7 @@ impl App {
         }
         if let Some(live) = &self.live {
             shells.extend(
-                live.tools
+                live.tools()
                     .iter()
                     .filter(|t| t.name == "shell" || t.name == "bash")
                     .map(|t| t.call_id.clone()),
@@ -2718,7 +2777,7 @@ impl App {
             let tool = self
                 .live
                 .as_ref()
-                .and_then(|live| live.tools.iter().rev().find(|t| !t.done))
+                .and_then(|live| live.tools().iter().rev().find(|t| !t.done))
                 .map(|t| format!(" · {}", t.name))
                 .unwrap_or_default();
             let tail = format!("  esc interrupt · Working in {dir}{tool}");
@@ -2951,6 +3010,85 @@ fn push_item_lines(
             }
             lines.push(Line::from(""));
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Ordered parts of a live assistant turn, rendered as they arrived.
+fn push_live_lines(
+    lines: &mut Vec<Line<'static>>,
+    live: &LiveAssistant,
+    width: usize,
+    spinner: usize,
+    verbose: bool,
+    expanded_shells: &std::collections::BTreeSet<String>,
+) {
+    let mut first = true;
+    for part in &live.parts {
+        match part {
+            LivePart::Reasoning(text) => push_reasoning_lines(lines, text, width, verbose),
+            LivePart::Text(text) => push_text_lines(lines, text, width),
+            LivePart::Tool(index) => {
+                if let Some(tool) = live.tool_store.get(*index) {
+                    push_tool_block(lines, tool, &mut first, width, verbose, spinner, expanded_shells);
+                }
+            }
+        }
+    }
+    if live.is_empty() {
+        let frame = spinner;
+        lines.push(Line::from(Span::styled(
+            format!("{} thinking…", SPINNER[frame % SPINNER.len()]),
+            Style::default().fg(pal().muted_dim),
+        )));
+    }
+    lines.push(Line::from(""));
+}
+
+/// Render one reasoning block (verbose shows everything, compact a short preview).
+fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, reasoning: &str, width: usize, verbose: bool) {
+    if reasoning.trim().is_empty() {
+        return;
+    }
+    // Verbose (default) shows every reasoning token; compact mode keeps a 600-char preview.
+    let rendered = if verbose {
+        reasoning.trim().to_string()
+    } else {
+        truncate(&reasoning.replace('\n', " "), 600)
+    };
+    for (index, line) in wrap_text(&rendered, width.saturating_sub(12).max(8))
+        .iter()
+        .enumerate()
+    {
+        let mut spans = Vec::new();
+        if index == 0 {
+            spans.push(Span::styled(
+                "thinking · ",
+                Style::default()
+                    .fg(pal().muted_dim)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+        } else {
+            spans.push(Span::raw("           "));
+        }
+        spans.push(Span::styled(
+            line.clone(),
+            Style::default()
+                .fg(pal().muted_dim)
+                .add_modifier(Modifier::ITALIC),
+        ));
+        lines.push(Line::from(spans));
+    }
+}
+
+/// Render one assistant prose block on the canvas.
+fn push_text_lines(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    if text.is_empty() {
+        return;
+    }
+    // Plain assistant prose on the canvas, light text on the near-black background.
+    for line in wrap_text(text, width.max(8)) {
+        lines.push(Line::from(Span::styled(line, Style::default().fg(pal().text))));
     }
 }
 
@@ -4033,27 +4171,6 @@ fn push_read_tool(
         lines.push(Line::from(Span::styled("    (empty output)", style_dim())));
     }
 }
-
-fn push_live_lines(
-    lines: &mut Vec<Line<'static>>,
-    live: &LiveAssistant,
-    width: usize,
-    spinner: usize,
-    verbose: bool,
-    expanded_shells: &std::collections::BTreeSet<String>,
-) {
-    push_assistant_lines(
-        lines,
-        &live.text,
-        &live.reasoning,
-        &live.tools,
-        width,
-        Some(spinner),
-        verbose,
-        expanded_shells,
-    );
-}
-
 fn compact_value(value: &Value, max: usize) -> String {
     let text = serde_json::to_string(value).unwrap_or_else(|_| value.to_string());
     truncate(&text, max)
@@ -5270,6 +5387,45 @@ mod tests {
         // The composer shrinks back and the input remains left-aligned.
         let text = render_text(&mut app, 100, 24);
         assert!(text.contains("Ask anything…"), "{text}");
+    }
+
+    /// A multi-step live turn must read in arrival order (thinking -> text ->
+    /// tool -> thinking -> tool). Regression: the live overlay bucketed every
+    /// tool call at the bottom and all thinking at the top.
+    #[tokio::test]
+    async fn live_turn_renders_parts_in_arrival_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.live = Some(LiveAssistant::new());
+        app.on_agent_event(AgentEvent::ReasoningDelta("FIRST-THINKING".into()));
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "c1".into(),
+            name: "read".into(),
+            input: json!({"path": "a.rs"}),
+        });
+        app.on_agent_event(AgentEvent::ToolEnd {
+            call_id: "c1".into(),
+            name: "read".into(),
+            output: "a".into(),
+            is_error: false,
+        });
+        app.on_agent_event(AgentEvent::ReasoningDelta("SECOND-THINKING".into()));
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "c2".into(),
+            name: "read".into(),
+            input: json!({"path": "b.rs"}),
+        });
+        let text = render_text(&mut app, 110, 40);
+        let first = text.find("FIRST-THINKING").expect("first thinking missing");
+        let tool_a = text.find("a.rs").expect("first tool missing");
+        let second = text.find("SECOND-THINKING").expect("second thinking missing");
+        let tool_b = text.find("b.rs").expect("second tool missing");
+        assert!(
+            first < tool_a && tool_a < second && second < tool_b,
+            "parts out of order: {text}"
+        );
     }
 
     #[tokio::test]

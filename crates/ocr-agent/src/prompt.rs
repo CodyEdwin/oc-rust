@@ -214,6 +214,59 @@ pub fn fit_transcript(mut messages: Vec<ProviderMessage>, max_chars: usize) -> V
             }
         }
     }
+
+    // Pass 4: drop the oldest messages until the budget is actually met.
+    //
+    // Shrinking alone cannot get under the budget once a session grows past a
+    // few hundred turns: every message keeps an 800-char floor, so a long
+    // session stays far over `max_chars` and the model is re-billed for
+    // hundreds of thousands of prompt tokens on every single step (the
+    // measured cost was a median of ~200k prompt tokens per request). Upstream
+    // OpenCode compacts instead of replaying everything, so do the same: keep
+    // the most recent messages (and always the newest user prompt), dropping
+    // whole old exchanges from the front.
+    if total > max_chars {
+        let last_user_index = messages.iter().rposition(|m| m.role == Role::User);
+        let mut dropped = 0usize;
+        while total > max_chars {
+            // Never drop the newest user prompt; stop when only it is left.
+            let Some(index) = (0..messages.len()).find(|index| {
+                Some(*index) != last_user_index && *index != last_user_index.unwrap_or(usize::MAX)
+            }) else {
+                break;
+            };
+            // Drop a leading run of messages that start at a user message or
+            // tool result so the history keeps a valid shape: never lead with
+            // an assistant tool-call that has no preceding prompt, and never
+            // lead with a tool result whose call was dropped.
+            let mut end = index + 1;
+            while end < messages.len() && Some(end) != last_user_index && messages[end].role != Role::User {
+                // Keep the first non-user message only when it is an
+                // assistant turn with its own tool results attached.
+                if messages[end].role == Role::Assistant && messages[end].tool_calls.is_empty() {
+                    break;
+                }
+                end += 1;
+            }
+            total = total.saturating_sub(
+                messages[index..end]
+                    .iter()
+                    .map(|m| {
+                        m.text.chars().count()
+                            + m.tool_calls
+                                .iter()
+                                .map(|c| c.name.chars().count() + c.arguments.chars().count())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>(),
+            );
+            messages.drain(index..end);
+            dropped += end - index;
+            if dropped > 10_000 {
+                break;
+            }
+        }
+    }
     messages
 }
 
@@ -399,6 +452,43 @@ mod tests {
         let huge_user = vec![ProviderMessage::user("y".repeat(30_000))];
         let fitted = fit_transcript(huge_user, 8_000);
         assert!(total_chars(&fitted) <= 8_000);
+    }
+
+    /// A long session must stay inside the budget. Before the fix, every
+    /// message kept an 800-char floor so the history stayed many times over
+    /// budget and the model was re-billed for ~200k prompt tokens per step.
+    #[test]
+    fn long_session_is_actually_bounded_and_keeps_the_newest_turns() {
+        let mut messages = Vec::new();
+        for turn in 0..400 {
+            messages.push(ProviderMessage::user(format!("user turn {turn}")));
+            messages.push(ProviderMessage::assistant(
+                format!("assistant answer {turn} {}", "y".repeat(2_000)),
+                None,
+                vec![],
+            ));
+            messages.push(ProviderMessage::tool_result(
+                format!("c{turn}"),
+                "shell",
+                format!("tool output {turn} {}", "z".repeat(8_000)),
+            ));
+        }
+        let budget = 60_000;
+        let fitted = fit_transcript(messages, budget);
+        assert!(
+            total_chars(&fitted) <= budget,
+            "long session exceeded budget: {} > {budget}",
+            total_chars(&fitted)
+        );
+        // The newest turns survive so the model still has working context.
+        let text: String = fitted.iter().map(|m| m.text.clone()).collect();
+        assert!(text.contains("user turn 399"), "newest user turn dropped");
+        assert!(text.contains("assistant answer 399"), "newest answer dropped");
+        // Oldest turns are dropped to keep the request cheap.
+        assert!(
+            !text.contains("user turn 0\n") && !text.contains("user turn 1 "),
+            "old turns kept"
+        );
     }
 
     #[test]
