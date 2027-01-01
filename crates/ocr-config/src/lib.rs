@@ -10,7 +10,7 @@ pub mod jsonc;
 pub mod paths;
 pub mod permission;
 
-pub use agents::{builtin_agents, load_agents, resolve_agent, AgentDef, ALL_TOOLS};
+pub use agents::{builtin_agents, canonical_tool_name, load_agents, resolve_agent, AgentDef, ALL_TOOLS};
 pub use config::{load_config, Config, ConfigError, CustomModel, ProviderConfig, ProviderOptions};
 pub use instructions::{discover_instructions, InstructionFile};
 pub use paths::Paths;

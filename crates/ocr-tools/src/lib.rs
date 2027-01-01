@@ -195,8 +195,10 @@ impl ToolRegistry {
         ctx: &ToolContext<'_>,
     ) -> Result<String, ToolError> {
         // The model-facing tool is `shell` (upstream OpenCode); `bash` remains accepted
-        // so existing tests, configs and resumed transcripts keep working.
-        let canonical = if name == "bash" { "shell" } else { name };
+        // so existing tests, configs and resumed transcripts keep working. The alias is
+        // resolved through `ocr_config::canonical_tool_name` so the agent availability
+        // gate and this executor can never disagree about the name (`oc_0009`).
+        let canonical = ocr_config::canonical_tool_name(name);
         let tool = self
             .tools
             .iter()

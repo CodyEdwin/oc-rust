@@ -394,6 +394,100 @@ impl AgentRuntime {
         Ok(memory.digest(MEMORY_DIGEST_CHARS, Some(session_id))?)
     }
 
+    /// Summarise the whole conversation into one summary message (`/compact`).
+    ///
+    /// One tool-free model call over the *fitted* transcript produces a concise
+    /// summary of what was asked, what was decided and what is still open; the
+    /// session's transcript is then replaced by a single summary message, so every
+    /// later step sends the summary instead of the whole history. That is the
+    /// token saving: after compaction a long session costs what a short one does.
+    ///
+    /// The pre-compaction transcript stays on disk as `<id>.jsonl.bak` (see
+    /// [`ocr_session::SessionStore::replace_messages`]) so nothing is lost.
+    ///
+    /// Returns the new summary message.
+    pub async fn compact_session(
+        &self,
+        session: &mut Session,
+        options: RunOptions,
+    ) -> Result<Message, AgentError> {
+        if session.messages.is_empty() {
+            return Err(AgentError::EmptyPrompt);
+        }
+        let agent = self.resolve_agent(&options.agent)?.clone();
+        let reference = options
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| m.to_string())
+            .or_else(|| session.meta.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| agent.model.clone().filter(|m| !m.trim().is_empty()))
+            .unwrap_or_else(|| self.config.selected_model());
+        let model = self.provider.resolve_model(&reference, false).await?;
+        // The transcript is fitted to the same budget a normal step uses, so a
+        // conversation too large for one request still compacts instead of failing.
+        let transcript = prompt::fit_transcript(
+            prompt::transcript_messages(session),
+            prompt::transcript_budget(&model),
+        );
+        let mut messages = transcript;
+        messages.push(ocr_provider::ProviderMessage::user(prompt::COMPACT_INSTRUCTION));
+        let request = ChatRequest {
+            model: model.clone(),
+            session_id: session.meta.id.clone(),
+            system: prompt::compact_system_prompt(&self.config),
+            messages,
+            // No tools: the summary is prose, and offering tools invites another
+            // tool loop on a request that is meant to end immediately.
+            tools: Vec::new(),
+            max_tokens: options.max_tokens,
+            temperature: options.temperature,
+            reasoning_effort: options.reasoning_effort.clone(),
+        };
+        let mut stream = self.provider.stream(request).await?;
+        let mut summary = String::new();
+        let mut usage: Option<TokenTotals> = None;
+        while let Some(item) = stream.next().await {
+            match item? {
+                StreamEvent::TextDelta(delta) => summary.push_str(&delta),
+                StreamEvent::Usage(u) => {
+                    usage = Some(TokenTotals {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        cache_read_tokens: u.cache_read_tokens,
+                        cache_write_tokens: u.cache_write_tokens,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let summary = summary.trim().to_string();
+        if summary.is_empty() {
+            return Err(AgentError::Provider(ocr_provider::ProviderError::Stream(
+                "compaction produced an empty summary".into(),
+            )));
+        }
+        // The note is recorded as a USER message, not an assistant one.
+        //
+        // This is deliberate: the compacted transcript is the whole history, and it
+        // must be a valid conversation for every provider we speak to. Anthropic
+        // Messages requires the first message to have role `user`; OpenAI and Gemini
+        // tolerate a leading assistant turn but treat it as an odd shape (the model
+        // reads a summary as if it had written it and tried to continue its own
+        // sentence). Recording the note as the operator's brief makes the shape
+        // unambiguous everywhere: one user message holding the handoff note, then
+        // whatever the operator asks next.
+        let mut message = Message::user(prompt::compaction_message(&summary));
+        // Provenance: record which model wrote the note, so a later transcript read
+        // can tell the handoff note came from a specific model rather than the operator.
+        message.model = Some(model.id.clone());
+        message.provider = Some(model.provider.clone());
+        message.usage = usage;
+        self.session_store
+            .replace_messages(session, vec![message.clone()])?;
+        Ok(message)
+    }
+
     /// Execute one user turn: append the prompt, stream model output, run tools
     /// and persist each step. Progress is emitted on `events`.
     ///
@@ -629,6 +723,12 @@ impl AgentRuntime {
                 if partial.name.trim().is_empty() {
                     continue;
                 }
+                // Canonicalise once, here, so the availability gate, the repeat
+                // guard, the permission lookup, the emitted tool result and the
+                // persisted transcript all agree on the tool's real name. Models
+                // (and upstream OpenCode) call the shell tool `bash`; `ocr` ships
+                // it as `shell` (`oc_0009`).
+                let name = ocr_config::canonical_tool_name(partial.name.trim()).to_string();
                 let raw = if partial.arguments.trim().is_empty() {
                     "{}".to_string()
                 } else {
@@ -640,21 +740,21 @@ impl AgentRuntime {
                 match serde_json::from_str::<Value>(&raw) {
                     Ok(value) if value.is_object() => calls.push(ParsedCall {
                         call_id,
-                        name: partial.name,
+                        name,
                         input: value,
                         parse_error: None,
                     }),
                     Ok(value) => calls.push(ParsedCall {
                         call_id,
-                        name: partial.name,
+                        name,
                         input: value,
                         parse_error: Some("tool arguments must be a JSON object".into()),
                     }),
                     Err(error) => calls.push(ParsedCall {
                         call_id,
-                        name: partial.name.clone(),
                         input: json!({ "_raw": raw }),
-                        parse_error: Some(format!("invalid JSON arguments for {}: {error}", partial.name)),
+                        parse_error: Some(format!("invalid JSON arguments for {name}: {error}")),
+                        name,
                     }),
                 }
             }

@@ -1416,3 +1416,201 @@ async fn runtime_syncs_lifecycle_memories_so_tool_and_digest_agree_at_startup() 
     );
     drop(temp);
 }
+
+/// Regression test for `oc_0009`: a model that calls the shell tool by its
+/// upstream OpenCode name `bash` must reach the shell tool through the
+/// availability gate and the permission gate, instead of being denied with
+/// "tool `bash` is not available for agent `autopilot`" and burning a turn.
+#[tokio::test]
+async fn model_supplied_bash_alias_reaches_the_shell_tool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // The model calls it `bash`; ocr ships the tool as `shell`.
+                    sse(&[&tool_call_chunk(
+                        "call_bash_1",
+                        "bash",
+                        r#"{"command":"printf alias-ok"}"#,
+                    )])
+                } else {
+                    sse(&[&text_chunk("The alias ran.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "run a command",
+            RunOptions::default(),
+            Arc::new(AutoApprover),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+
+    // The alias must not be rejected: the tool ran and produced real output.
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert!(requests.len() >= 2, "expected a follow-up step after the tool");
+    let second = requests[1].body["messages"].as_array().unwrap();
+    let tool_msg = second.iter().find(|m| m["role"] == "tool").unwrap();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(
+        !content.contains("is not available for agent"),
+        "the `bash` alias must pass the availability gate: {content}"
+    );
+    assert!(
+        content.contains("alias-ok"),
+        "the `bash` alias must execute the shell tool: {content}"
+    );
+
+    // The transcript records the canonical name, so resumed sessions and the UI
+    // show one consistent tool name.
+    let loaded = rt.load_session(&session.meta.id).unwrap();
+    let (_, name, _, _, _) = loaded.messages[1].tools().next().unwrap();
+    assert_eq!(name, "shell");
+    assert!(outcome.text.contains("alias"), "{}", outcome.text);
+    drop(temp);
+}
+
+/// `/compact` must actually cut the tokens a long run sends, not just tidy the view.
+///
+/// Builds a session with a long history, compacts it with one model call, and
+/// asserts that the *next* request is built from the short handoff note instead of
+/// the whole transcript — the entire point of the feature for a conversation as
+/// long as Cody Reichenbach's.
+#[tokio::test]
+async fn compaction_replaces_history_so_the_next_request_is_small() {
+    let (server, requests) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                // The compaction request asks for a summary; the follow-up turn is a
+                // normal answer. Both are plain text here.
+                sse(&[&text_chunk(
+                    "## Goal\nReduce token spend on long runs.\n## Done\nCompacted.\n## Open\nNone.",
+                )])
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+
+    // A conversation with real weight in it: many turns with long bodies.
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let filler = "x".repeat(1_500);
+    for turn in 0..12 {
+        rt.session_store()
+            .append_message(
+                &mut session,
+                ocr_session::Message::user(format!("question {turn} {filler}")),
+            )
+            .unwrap();
+        let mut assistant = ocr_session::Message::assistant(None, None);
+        assistant
+            .parts
+            .push(ocr_session::Part::text(format!("answer {turn} {filler}")));
+        rt.session_store()
+            .append_message(&mut session, assistant)
+            .unwrap();
+    }
+    let before_messages = session.messages.len();
+    assert_eq!(before_messages, 24, "the fixture must have a long transcript");
+
+    // One compaction call replaces the transcript with a single summary message.
+    let summary = rt
+        .compact_session(&mut session, RunOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        summary.text().contains("## Goal"),
+        "the summary is kept as the transcript: {:?}",
+        summary.text()
+    );
+    assert_eq!(session.messages.len(), 1, "the transcript is the note alone");
+    let reloaded = rt.load_session(&session.meta.id).unwrap();
+    assert_eq!(
+        reloaded.messages.len(),
+        1,
+        "compaction is persisted, so a restart does not bring the history back"
+    );
+
+    // Now run a normal turn and inspect what the model was actually sent.
+    requests.lock().unwrap().clear();
+    let mut session = reloaded;
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &mut session,
+        "continue where we left off",
+        RunOptions::default(),
+        Arc::new(AutoApprover),
+        tx,
+    )
+    .await
+    .unwrap();
+    let _events = drain(rx).await;
+
+    let sent = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path == "/openai/v1/chat/completions")
+        .expect("the turn must have called the model")
+        .body["messages"]
+        .to_string();
+    assert!(
+        sent.contains("## Goal"),
+        "the summary must reach the next request: {sent}"
+    );
+    assert!(
+        !sent.contains("question 0 "),
+        "the old history must NOT be sent again after compaction: {sent}"
+    );
+    assert!(
+        sent.len() < 40_000,
+        "the next request must be small: {} chars",
+        sent.len()
+    );
+    drop(temp);
+}
+
+/// Compaction of an empty session is an error, not a silent no-op model call.
+#[tokio::test]
+async fn compaction_of_an_empty_session_is_rejected() {
+    let (server, _cap) = mock_go(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => models_response(),
+        _ => (404, "application/json".into(), "{}".into()),
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let mut session = rt.create_session("autopilot", None).unwrap();
+    let error = rt
+        .compact_session(&mut session, RunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ocr_agent::AgentError::EmptyPrompt),
+        "expected an empty-prompt error, got {error:?}"
+    );
+    drop(temp);
+}

@@ -352,6 +352,60 @@ fn truncate_middle(text: &str, target: usize) -> String {
     out
 }
 
+/// Instruction appended as the final user message of a compaction request.
+///
+/// Cody Reichenbach's `/compact` (2027-01-01): the whole conversation is
+/// summarised in ONE model call and the transcript is replaced by the summary,
+/// so a long session stops re-sending its history (and re-billing it) on every
+/// later step. Without a concrete brief the model tends to reply conversationally
+/// and drop the facts the next turn needs, so the instruction names exactly what
+/// must survive.
+pub const COMPACT_INSTRUCTION: &str = "\
+Summarise the entire conversation above into one compact handoff note for the assistant that will continue this work.
+
+Write the note as plain prose in these sections, and nothing else:
+
+## Goal
+What Cody Reichenbach asked for, in his own terms.
+
+## Done
+What was actually completed or changed, naming real files, commits, commands and results.
+
+## Decisions
+Choices made and why, including anything rejected.
+
+## Open
+What is still unfinished, blocked or unknown — concrete next steps.
+
+Rules:
+- Keep every file path, command, identifier, number and error message that matters; they are what makes the note usable.
+- Prefer facts over narrative; no greetings, no apologies, no filler.
+- Do not speculate about anything that is not in the conversation.
+- If the conversation is trivial, say so briefly rather than inventing structure.";
+
+/// System prompt for a compaction request.
+///
+/// Deliberately short and free of tools/memory rules: this is a summarisation
+/// job, not a working turn, and the smaller the prompt the cheaper the call.
+pub fn compact_system_prompt(config: &Config) -> String {
+    let user_name = config.user_name();
+    format!(
+        "You are ocr, a low-memory Rust coding agent (author: Cody Reichenbach).\n\
+         You are compacting an existing conversation into a handoff note that will replace it.\n\
+         Address the person you are helping as {user_name}.\n\
+         Be exact, terse and complete: the next assistant will see ONLY your note, not the conversation.\n"
+    )
+}
+
+/// Wrap a compaction summary so a resumed session reads it unambiguously.
+///
+/// The note becomes the session's first (and possibly only) assistant message.
+/// The marker keeps it distinguishable from an ordinary answer both in the TUI
+/// and when the transcript is re-read by the model.
+pub fn compaction_message(summary: &str) -> String {
+    format!("## Conversation compacted\n\n{}", summary.trim())
+}
+
 /// Maximum transcript characters derived from the model's context window.
 pub fn transcript_budget(model: &Model) -> usize {
     let tokens = model.context_limit.min(1_000_000) as usize;

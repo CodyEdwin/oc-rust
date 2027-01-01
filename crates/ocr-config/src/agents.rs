@@ -61,9 +61,28 @@ pub struct AgentDef {
     pub builtin: bool,
 }
 
+/// Map a model-supplied tool name onto the tool `ocr` actually ships.
+///
+/// Upstream OpenCode and most model families call the shell tool `bash`; `ocr`
+/// ships it as `shell` (see `crates/ocr-tools/src/lib.rs`). This alias has to be
+/// applied **before** any name check — the agent availability gate, the repeat
+/// guard, the emitted tool specs and the executor must all agree on one name, or
+/// a model that emits `bash` gets a hard denial and burns a turn (issue
+/// `oc_0009`). Keeping the mapping here means there is exactly one place to read.
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "bash" => "shell",
+        other => other,
+    }
+}
+
 impl AgentDef {
     /// Whether this agent may call `tool`.
+    ///
+    /// The name is canonicalised first so the `bash` → `shell` alias works at the
+    /// gate as well as in the executor (`oc_0009`).
     pub fn allows_tool(&self, tool: &str) -> bool {
+        let tool = canonical_tool_name(tool);
         // Memory and issue reporting are mandatory for every agent, including
         // read-only and custom agents: any agent can discover an upstream
         // OpenCode problem and must be able to record it.

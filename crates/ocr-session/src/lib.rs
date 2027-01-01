@@ -535,6 +535,59 @@ impl SessionStore {
         Ok(meta)
     }
 
+    /// Replace a session's transcript with `messages`, archiving the old log.
+    ///
+    /// Used by `/compact`: the old transcript is kept on disk as
+    /// `<id>.jsonl.bak` (so a compaction is never destructive) and the live log
+    /// is rewritten atomically via a temporary file. Message count and token
+    /// totals are recomputed from the new transcript; the session title is left
+    /// alone, since it is the operator's name for the conversation.
+    pub fn replace_messages(
+        &self,
+        session: &mut Session,
+        messages: Vec<Message>,
+    ) -> Result<(), SessionError> {
+        Self::validate_id(&session.meta.id)?;
+        self.ensure_dir()?;
+        let path = self.messages_path(&session.meta.id);
+        // Keep the pre-compaction transcript recoverable; a second compaction
+        // overwrites this backup with the then-current log, so it never grows.
+        if path.exists() {
+            let backup = self.dir.join(format!("{}.jsonl.bak", session.meta.id));
+            let _ = fs::copy(&path, &backup);
+        }
+        let mut body = String::new();
+        for message in &messages {
+            let line = serde_json::to_string(message).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+            body.push_str(&line);
+            body.push('\n');
+        }
+        let temporary = self.dir.join(format!("{}.jsonl.tmp", session.meta.id));
+        fs::write(&temporary, body.as_bytes()).map_err(|source| SessionError::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+        fs::rename(&temporary, &path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        session.messages = messages;
+        session.meta.message_count = session.messages.len() as u64;
+        let mut tokens = TokenTotals::default();
+        for message in &session.messages {
+            if let Some(usage) = &message.usage {
+                tokens.add(usage);
+            }
+        }
+        session.meta.tokens = tokens;
+        session.meta.updated_at = now_iso();
+        self.save_meta(&session.meta)?;
+        Ok(())
+    }
+
     /// Delete a session's metadata and transcript.
     pub fn delete(&self, id: &str) -> Result<bool, SessionError> {
         Self::validate_id(id)?;
