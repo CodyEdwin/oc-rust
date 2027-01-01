@@ -236,9 +236,27 @@ impl RunState {
             .count()
     }
 
-    /// Latest evidence by check name.
-    fn latest_evidence(&self, name: &str) -> Option<&Evidence> {
-        self.evidence.iter().rev().find(|e| e.name == name)
+    /// Index of the latest evidence record for a check name.
+    ///
+    /// The gate needs the *position* (not just the record) so it can tell whether a
+    /// later passing record supersedes an earlier failure: evidence is append-only, so
+    /// everything after this index is newer.
+    fn latest_evidence_index(&self, name: &str) -> Option<usize> {
+        self.evidence.iter().rposition(|e| e.name == name)
+    }
+
+    /// Every distinct check name that has evidence recorded, in first-seen order.
+    ///
+    /// Used by the Verify gate, which judges each check by its latest record
+    /// instead of by every record that ever happened.
+    fn check_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for item in &self.evidence {
+            if !names.contains(&item.name.as_str()) {
+                names.push(item.name.as_str());
+            }
+        }
+        names
     }
 
     /// Human-readable status block returned to the model or CLI.
@@ -871,12 +889,20 @@ impl Lifecycle {
                 if state.evidence.is_empty() {
                     missing.push("no evidence recorded".into());
                 }
-                let mut names: Vec<&str> = state.evidence.iter().map(|e| e.name.as_str()).collect();
-                names.sort_unstable();
-                names.dedup();
-                for name in names {
-                    if let Some(last) = state.latest_evidence(name) {
-                        if last.status != "pass" {
+                // A check that failed earlier is not a permanent block: once a later
+                // passing record supersedes it, the failure is history. Only a check
+                // whose *latest* record is still failing keeps the gate closed, so a
+                // stale failure under an old check name cannot wedge the run forever
+                // (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 2).
+                for name in state.check_names() {
+                    let Some(last) = state.latest_evidence_index(name) else {
+                        continue;
+                    };
+                    if state.evidence[last].status != "pass" {
+                        // Superseded by any later passing record, whatever its check name:
+                        // evidence is append-only, so a later pass is the newer truth.
+                        let superseded = state.evidence[last + 1..].iter().any(|e| e.status == "pass");
+                        if !superseded {
                             missing.push(format!("latest evidence `{name}` is failing"));
                         }
                     }
@@ -1029,6 +1055,18 @@ impl Lifecycle {
             )));
         }
         let natural = Self::next_phase(state);
+        // An explicit `advance to=operate` from Release is the documented Release ->
+        // Operate -> Done chain: a run that was started with target `released` may still
+        // be taken into Operate. Accepting it promotes the target to `operated` so the
+        // gate and the final Done step stay consistent instead of demanding `done`
+        // (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+        let promote_to_operate =
+            state.phase == Phase::Release && requested == Some(Phase::Operate) && natural == Phase::Done;
+        let natural = if promote_to_operate {
+            Phase::Operate
+        } else {
+            natural
+        };
         if let Some(target) = requested {
             if target != natural {
                 return Err(LifecycleError::Invalid(format!(
@@ -1038,6 +1076,9 @@ impl Lifecycle {
                     target.as_str()
                 )));
             }
+        }
+        if promote_to_operate {
+            state.target = "operated".into();
         }
         let from = state.phase;
         state.phase = natural;
@@ -1284,6 +1325,138 @@ mod tests {
         let msg = lc.apply(req("advance")).unwrap();
         assert!(msg.contains("release -> operate"), "{msg}");
         assert!(lc.apply(req("advance")).unwrap().contains("operate -> done"));
+    }
+
+    #[test]
+    fn released_target_can_still_advance_into_operate() {
+        // A run started with target `released` used to error on `advance to=operate`
+        // ("the allowed next phase is done ... got operate") even though the tool
+        // description and agent prompt document the Release -> Operate -> Done chain
+        // (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 1).
+        let temp = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new(temp.path());
+        let mut start = req("start");
+        start.goal = Some("Ship it".into());
+        start.target = Some("released".into());
+        lc.apply(start).unwrap();
+        let mut plan = req("plan");
+        plan.brief = Some("b".into());
+        plan.summary = Some("s".into());
+        plan.criteria = vec!["c".into()];
+        plan.tasks = vec![TaskInput::Title("t".into())];
+        lc.apply(plan).unwrap();
+        lc.apply(req("advance")).unwrap(); // plan -> build
+        let mut t = req("task");
+        t.id = Some("t1".into());
+        t.status = Some("done".into());
+        lc.apply(t).unwrap();
+        lc.apply(req("advance")).unwrap(); // build -> verify
+        for (name, kind) in [("test", "command"), ("review", "review")] {
+            let mut e = req("evidence");
+            e.name = Some(name.into());
+            e.kind = Some(kind.into());
+            e.status = Some("pass".into());
+            e.summary = Some("ok".into());
+            lc.apply(e).unwrap();
+        }
+        lc.apply(req("advance")).unwrap(); // verify -> review
+        lc.apply(req("advance")).unwrap(); // review -> release
+        let mut c = req("criterion");
+        c.id = Some("c1".into());
+        c.status = Some("met".into());
+        c.evidence = Some("tests".into());
+        lc.apply(c).unwrap();
+        let mut e = req("evidence");
+        e.name = Some("release".into());
+        e.kind = Some("release".into());
+        e.status = Some("pass".into());
+        e.summary = Some("published".into());
+        lc.apply(e).unwrap();
+
+        let mut to_operate = req("advance");
+        to_operate.to = Some("operate".into());
+        let msg = lc.apply(to_operate).unwrap();
+        assert!(msg.contains("release -> operate"), "{msg}");
+        // The target was promoted so the run can finish from Operate.
+        let state = lc.current().unwrap().unwrap();
+        assert_eq!(state.target, "operated");
+        assert_eq!(state.phase.as_str(), "operate");
+        assert!(lc.apply(req("advance")).unwrap().contains("operate -> done"));
+    }
+
+    /// A stale failing check must not wedge the Verify gate forever: once a later
+    /// passing record supersedes it, the gate opens again (Cody Reichenbach's report,
+    /// 2027-01-01, ~/ocr_issues.md item 2).
+    #[test]
+    fn later_passing_evidence_supersedes_a_stale_failure_in_verify() {
+        let temp = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new(temp.path());
+        let mut start = req("start");
+        start.goal = Some("Gate stale failures".into());
+        lc.apply(start).unwrap();
+        let mut plan = req("plan");
+        plan.brief = Some("b".into());
+        plan.summary = Some("s".into());
+        plan.criteria = vec!["c".into()];
+        plan.tasks = vec![TaskInput::Title("t".into())];
+        lc.apply(plan.clone()).unwrap();
+        lc.apply(req("advance")).unwrap(); // plan -> build
+        let mut t = req("task");
+        t.id = Some("t1".into());
+        t.status = Some("done".into());
+        lc.apply(t.clone()).unwrap();
+        lc.apply(req("advance")).unwrap(); // build -> verify
+
+        // The first run of the suite fails under the check name `test`.
+        let mut failed = req("evidence");
+        failed.name = Some("test".into());
+        failed.status = Some("fail".into());
+        failed.summary = Some("3 tests failed".into());
+        lc.apply(failed).unwrap();
+        let blocked = lc.apply(req("advance")).unwrap_err().to_string();
+        assert!(
+            blocked.contains("latest evidence `test` is failing"),
+            "a failing check must block Verify: {blocked}"
+        );
+
+        // A later green run recorded under a different name is the newer truth.
+        let mut passing = req("evidence");
+        passing.name = Some("cargo xtask check".into());
+        passing.kind = Some("command".into());
+        passing.status = Some("pass".into());
+        passing.command = Some("cargo xtask check".into());
+        passing.summary = Some("all checks passed".into());
+        lc.apply(passing).unwrap();
+        let state = lc.current().unwrap().unwrap();
+        assert!(
+            lc.gate(&state).is_empty(),
+            "a later pass must supersede the stale failure: {:?}",
+            lc.gate(&state)
+        );
+        assert!(
+            lc.apply(req("advance")).is_ok(),
+            "Verify must open once a passing record supersedes the stale failure"
+        );
+
+        // ... but a still-latest failure under its own name keeps the gate shut.
+        let temp2 = tempfile::tempdir().unwrap();
+        let lc2 = Lifecycle::new(temp2.path());
+        let mut start2 = req("start");
+        start2.goal = Some("Gate real failures".into());
+        lc2.apply(start2).unwrap();
+        lc2.apply(plan.clone()).unwrap();
+        lc2.apply(req("advance")).unwrap();
+        lc2.apply(t.clone()).unwrap();
+        lc2.apply(req("advance")).unwrap();
+        let mut real = req("evidence");
+        real.name = Some("clippy".into());
+        real.status = Some("fail".into());
+        real.summary = Some("warning: unused variable".into());
+        lc2.apply(real).unwrap();
+        assert!(
+            lc2.apply(req("advance")).is_err(),
+            "the newest record failing must still block Verify"
+        );
     }
 
     #[test]
