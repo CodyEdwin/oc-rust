@@ -488,6 +488,64 @@ impl AgentRuntime {
         Ok(message)
     }
 
+    /// Ask the model to name this conversation (`/title` with no argument).
+    ///
+    /// One tool-free model call, exactly like [`Self::compact_session`]: the
+    /// fitted transcript is sent with a short "give me a title" instruction and
+    /// the reply is reduced to a single safe title line. Nothing is written
+    /// here — the caller decides whether to persist it, so a failed or silly
+    /// reply can never rename a session on its own.
+    ///
+    /// Only the *most recent* transcript window is sent, because a title
+    /// describes the conversation's subject and does not need the whole
+    /// history re-billed (the same fitted budget a normal step uses).
+    pub async fn generate_title(&self, session: &Session, options: RunOptions) -> Result<String, AgentError> {
+        if session.messages.is_empty() {
+            return Err(AgentError::EmptyPrompt);
+        }
+        let agent = self.resolve_agent(&options.agent)?.clone();
+        let reference = options
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| m.to_string())
+            .or_else(|| session.meta.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| agent.model.clone().filter(|m| !m.trim().is_empty()))
+            .unwrap_or_else(|| self.config.selected_model());
+        let model = self.provider.resolve_model(&reference, false).await?;
+        let mut messages = prompt::fit_transcript(
+            prompt::transcript_messages(session),
+            prompt::transcript_budget(&model),
+        );
+        messages.push(ocr_provider::ProviderMessage::user(prompt::TITLE_INSTRUCTION));
+        let request = ChatRequest {
+            model,
+            session_id: session.meta.id.clone(),
+            system: prompt::title_system_prompt(&self.config),
+            messages,
+            // No tools: a title is one line of prose, and offering tools invites
+            // a tool loop on a request that should end immediately.
+            tools: Vec::new(),
+            max_tokens: options.max_tokens,
+            temperature: options.temperature,
+            reasoning_effort: options.reasoning_effort.clone(),
+        };
+        let mut stream = self.provider.stream(request).await?;
+        let mut raw = String::new();
+        while let Some(item) = stream.next().await {
+            if let StreamEvent::TextDelta(delta) = item? {
+                raw.push_str(&delta);
+            }
+        }
+        let title = prompt::sanitise_generated_title(&raw);
+        if title.is_empty() {
+            return Err(AgentError::Provider(ocr_provider::ProviderError::Stream(
+                "the model returned no usable title".into(),
+            )));
+        }
+        Ok(title)
+    }
+
     /// Execute one user turn: append the prompt, stream model output, run tools
     /// and persist each step. Progress is emitted on `events`.
     ///

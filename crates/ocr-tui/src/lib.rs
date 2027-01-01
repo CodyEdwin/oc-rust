@@ -61,6 +61,11 @@ pub enum TuiError {
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SIDEBAR_WIDTH: u16 = 34;
+/// Left inset of the composer box (its blue accent bar sits at this column).
+/// The footer's working animation and its `● Ready` line are padded by the same
+/// amount so the box, the ■ wave and the Ready line all hang off one vertical
+/// edge (Cody Reichenbach, confirmed against a screenshot of the real TUI).
+const BOX_GUTTER: u16 = 2;
 const MAX_NOTICES: usize = 12;
 
 // Palette colors come from the active bundled theme (`theme.rs`); the default is
@@ -349,6 +354,11 @@ enum AppEvent {
     Compacted {
         session: Box<Session>,
         result: Result<String, String>,
+    },
+    /// `/title` (no argument) finished: the model proposed a title for this
+    /// conversation. Nothing is renamed until the UI accepts it.
+    Titled {
+        title: Result<String, String>,
     },
 }
 
@@ -2552,10 +2562,11 @@ impl App {
             }
             "/title" => {
                 if rest.is_empty() {
-                    self.add_system(format!(
-                        "Title: {}. Usage: /title New title",
-                        self.session.meta.title
-                    ));
+                    // Bare `/title`: the *agent* names the conversation — the model is
+                    // shown the transcript and asked for one short line. Manual
+                    // `session.rename` (the command palette) only previews the title,
+                    // so the two never fight over the same keystroke.
+                    self.generate_title().await;
                 } else {
                     match self.runtime.session_store().rename(&self.session.meta.id, rest) {
                         Ok(meta) => {
@@ -2611,6 +2622,37 @@ impl App {
             "/compact" => self.compact_conversation().await,
             other => self.add_system(format!("Unknown command `{other}`. Type /help for commands.")),
         }
+    }
+
+    /// Ask the model to name this conversation (bare `/title`).
+    ///
+    /// Same shape as [`Self::compact_conversation`]: the model call runs on a
+    /// worker so the render loop never blocks, and the answer comes back as an
+    /// [`AppEvent::Titled`]. The reply is only *proposed* — the event handler
+    /// renames the session (and persists it) when it arrives, so a cancelled or
+    /// failed request cannot leave a half-renamed session behind.
+    async fn generate_title(&mut self) {
+        if self.running {
+            self.add_system("A turn is still running — wait for it to finish, then /title.");
+            return;
+        }
+        if self.session.messages.is_empty() {
+            self.add_system("Nothing to title yet — send a prompt first, or /title <new title>.");
+            return;
+        }
+        self.status = Some(("Naming this conversation…".into(), false));
+        let runtime = self.runtime.clone();
+        let session = self.session.clone();
+        let options = self.run_options();
+        let ui_tx = self.ui_tx.clone();
+        let worker = tokio::spawn(async move {
+            let title = runtime
+                .generate_title(&session, options)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(AppEvent::Titled { title });
+        });
+        self.worker = Some(worker);
     }
 
     /// Summarise the whole conversation into one handoff note and clear the view.
@@ -2819,6 +2861,37 @@ impl App {
                     }
                 }
             }
+            AppEvent::Titled { title } => {
+                // The model proposed a title from the transcript. Only now does the
+                // session actually get renamed, so a cancelled or failed request can
+                // never leave a half-renamed session behind.
+                match title {
+                    Ok(title) => {
+                        let title = title.trim().to_string();
+                        if title.is_empty() {
+                            self.add_system("Title generation returned nothing — title unchanged.");
+                            self.status = Some(("Title unchanged".into(), true));
+                        } else {
+                            match self.runtime.session_store().rename(&self.session.meta.id, &title) {
+                                Ok(meta) => {
+                                    self.session.meta.title = meta.title.clone();
+                                    self.status = Some((format!("Title: {title}"), false));
+                                    self.add_system(format!("Session renamed to \u{201c}{title}\u{201d}"));
+                                    self.refresh_sidebar();
+                                }
+                                Err(error) => {
+                                    self.add_system(format!("Could not rename the session: {error}"));
+                                    self.status = Some(("Rename failed — see conversation".into(), true));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.add_system(format!("Title generation failed: {error}"));
+                        self.status = Some(("Title generation failed — see conversation".into(), true));
+                    }
+                }
+            }
         }
     }
 
@@ -2873,8 +2946,8 @@ impl App {
             Block::default().style(Style::default().bg(pal().bg).fg(pal().text)),
             area,
         );
-        if area.width < 24 || area.height < 8 {
-            let msg = "terminal too small — resize to at least 24x8";
+        if area.width < 24 || area.height < 9 {
+            let msg = "terminal too small — resize to at least 24x9";
             frame.render_widget(
                 Paragraph::new(Span::styled(msg, Style::default().fg(pal().muted))),
                 area,
@@ -2887,7 +2960,10 @@ impl App {
         let composer_text_width = Self::composer_text_width(area.width);
         let input_lines = self.composer_lines(composer_text_width as usize);
         let composer_rows = input_lines.len().clamp(1, 8);
-        let composer_height = (composer_rows + 3) as u16;
+        // +1 padding row above the input, +1 blank spacer row between the prompt text and the
+        // meta line, +1 meta row, +1 padding row below it — so the agent/model/OpenCode line
+        // hangs one row under the text instead of touching it.
+        let composer_height = (composer_rows + 4) as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -3264,10 +3340,10 @@ impl App {
         // Use the full client width with a small left/right gutter — never centered/floating.
         let column = area.width;
         let column_x = area.x;
-        let inner_width = column.saturating_sub(4).max(10) as usize;
+        let inner_width = column.saturating_sub(BOX_GUTTER * 2).max(10) as usize;
         let inner_height = area.height.max(1) as usize;
         let content = Rect {
-            x: column_x + 2,
+            x: column_x + BOX_GUTTER,
             y: area.y,
             width: inner_width.min(u16::MAX as usize) as u16,
             height: area.height,
@@ -3381,13 +3457,25 @@ impl App {
             }
             rows
         };
+        // Widths of the visible rows' text, computed before the window is moved
+        // into the paragraph widget. One `usize` per visible row: no strings are
+        // cloned, and only the rows that can be on screen are measured.
+        let row_widths: Vec<usize> = window.iter().map(selection::row_text_width).collect();
         let paragraph = Paragraph::new(Text::from(window)).scroll((0, 0));
         frame.render_widget(paragraph, content);
         // Selection highlight is painted over the rendered cells, after the text is
         // in the buffer: a cell style change only, so the underlying colours of a
         // diff or code block still read through.
         if let Some(selected) = self.selection {
-            selection::highlight(frame.buffer_mut(), content, &selected, scroll);
+            // Pass each document row's real text width so the highlight stops at
+            // the last character instead of painting the blank padding to the
+            // pane edge (Cody Reichenbach). `window` holds exactly the visible
+            // rows (`window[i]` is document row `scroll + i`), so the lookup is
+            // a slice index — the whole transcript is never walked.
+            selection::highlight_with(frame.buffer_mut(), content, &selected, scroll, |row| {
+                row.checked_sub(scroll)
+                    .and_then(|index| row_widths.get(index).copied())
+            });
         }
 
         // Thin scrollbar on the right of the chat area when the conversation overflows. Geometry is
@@ -3573,8 +3661,8 @@ impl App {
 
     fn render_composer(&self, frame: &mut Frame<'_>, area: Rect, input_lines: Vec<Line<'static>>) {
         // Raised prompt box with a blue left accent bar, aligned to the full client width.
-        let width = area.width.saturating_sub(4).max(20);
-        let x = area.x + 2;
+        let width = area.width.saturating_sub(BOX_GUTTER * 2).max(20);
+        let x = area.x + BOX_GUTTER;
         let rect = Rect {
             x,
             y: area.y,
@@ -3631,6 +3719,10 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(meta)), meta_rect);
     }
 
+    /// Bottom status row. The working animation (ten ■ during a turn) and the
+    /// idle `● Ready` line both start at the composer box's left edge — the
+    /// `BOX_GUTTER` column where the accent bar sits — instead of at column 0,
+    /// so the box and the status row hang off one vertical edge.
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
         let dir = self.workspace_label();
         let hints = if self.running {
@@ -3638,8 +3730,12 @@ impl App {
         } else {
             " PgUp/↑↓ scroll · /help · Ctrl+B sidebar · Ctrl+C quit "
         };
-        let left_room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(hints) + 1);
-        let mut spans: Vec<Span<'static>> = Vec::new();
+        // Indent past the box gutter; the pad is spent from the same width budget so
+        // the right-hand hints keep their exact right-aligned position.
+        let gutter = BOX_GUTTER.min(area.width);
+        let width = area.width.saturating_sub(gutter);
+        let left_room = (width as usize).saturating_sub(UnicodeWidthStr::width(hints) + 1);
+        let mut spans: Vec<Span<'static>> = vec![Span::raw(" ".repeat(gutter as usize))];
         if self.running {
             // OpenCode-style bottom-left working animation: a wave of 10 dots sweeping blue
             // across dim dots, followed by the interrupt hint and live progress.
@@ -5345,6 +5441,65 @@ mod tests {
         );
     }
 
+    /// The composer's meta line (`Autopilot  Deepseek …  OpenCode`) must hang on its
+    /// own row *below* the prompt text with one blank row in between.
+    ///
+    /// Regression: the meta row was anchored directly under the input with no gap,
+    /// so it read as a second line of the prompt (`Autopilot Deepseek V4.1 …` glued
+    /// to the text Cody Reichenbach typed). The composer now reserves one extra
+    /// spacer row, so the rows between the text and the meta line must be blank.
+    #[tokio::test]
+    async fn composer_meta_line_sits_below_the_prompt_with_a_blank_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        let width = 100u16;
+        let text = render_text(&mut app, width, 24);
+        let rows: Vec<&str> = text.lines().collect();
+
+        // The meta line is the row holding the agent name inside the composer.
+        let meta_row = rows
+            .iter()
+            .position(|row| row.contains("Autopilot") && row.contains("OpenCode"))
+            .unwrap_or_else(|| panic!("composer meta line missing: {text}"));
+
+        // The prompt placeholder sits on the row directly above the blank spacer.
+        let prompt_row = rows
+            .iter()
+            .position(|row| row.contains("Ask anything"))
+            .unwrap_or_else(|| panic!("prompt placeholder missing: {text}"));
+
+        assert!(
+            meta_row >= prompt_row + 2,
+            "meta line must be at least two rows below the prompt text \
+             (prompt row {prompt_row}, meta row {meta_row}):\n{text}"
+        );
+
+        // And the row in between must really be empty — the visual gap, not just a
+        // re-ordered meta line. The composer's left accent bar stays on every row of
+        // the box, so only the text inside the box is compared.
+        let inside = |row: &str| {
+            row.chars()
+                .filter(|c| !matches!(c, '│' | '▌' | ' '))
+                .collect::<String>()
+        };
+        let spacer = rows[meta_row - 1];
+        assert!(
+            inside(spacer).is_empty(),
+            "expected a blank spacer row between the prompt and the meta line, \
+             got {:?}:\n{text}",
+            inside(spacer)
+        );
+
+        // The meta line itself must be a single line: nothing else glued onto it.
+        assert!(
+            !rows[meta_row].contains("Ask anything"),
+            "prompt text must not share the meta row: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn renders_welcome_sidebar_live_stream_tools_and_approval_modal() {
         let temp = tempfile::tempdir().unwrap();
@@ -5462,6 +5617,53 @@ mod tests {
         app.handle_key(key(KeyCode::Esc)).await.unwrap();
         assert!(app.pending_approval.is_none());
         assert!(app.running, "denying an approval should not cancel the turn");
+    }
+
+    /// The working ■ wave and the idle `● Ready` line must start at the same
+    /// column as the composer box's left edge (its accent bar), not two columns
+    /// to its left. Cody Reichenbach spotted the offset in a screenshot: the box
+    /// began at column 2 while both status rows began at column 0.
+    ///
+    /// The check measures real rendered cells, so it fails if the composer, the
+    /// chat pane and the footer ever drift apart again.
+    #[tokio::test]
+    async fn footer_status_rows_align_with_the_composer_box_left_edge() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.refresh_memory().await;
+
+        // Column of the first non-blank cell in the last five rows, plus the column
+        // of the composer box's accent bar on the row that carries it.
+        let first_col = |text: &str, needle: &str| -> Option<usize> {
+            text.lines()
+                .find(|row| row.contains(needle))
+                .map(|row| row.chars().take_while(|c| *c == ' ').count())
+        };
+
+        // Idle: the Ready line and the composer accent bar share a column.
+        let text = render_text(&mut app, 110, 30);
+        let ready_col = first_col(&text, "Ready").expect("no Ready row");
+        let bar_col = first_col(&text, "│").expect("no composer accent bar");
+        assert_eq!(
+            ready_col, bar_col,
+            "Ready line starts at column {ready_col} but the composer box starts at {bar_col}\n{text}"
+        );
+        assert_eq!(
+            bar_col, BOX_GUTTER as usize,
+            "the composer box should sit at the shared gutter column {BOX_GUTTER}\n{text}"
+        );
+
+        // Running: the ■ wave starts on that same column.
+        app.running = true;
+        app.live = Some(LiveAssistant::new());
+        let text = render_text(&mut app, 110, 30);
+        let dots_col = first_col(&text, "■").expect("no working animation row");
+        assert_eq!(
+            dots_col, bar_col,
+            "working animation starts at column {dots_col} but the composer box starts at {bar_col}\n{text}"
+        );
     }
 
     #[tokio::test]
@@ -6479,9 +6681,19 @@ mod tests {
         // A clickable "↓ Jump to latest" pill appears above the chat box on the right while scrolled up.
         assert!(text.contains("↓ Jump to latest"), "jump button missing: {text}");
         let jump = app.jump_button.expect("jump button rect should be tracked");
+        // The pill hangs on the last chat row, directly above the composer box. The
+        // composer grows with the prompt, so the row is derived from what was actually
+        // rendered rather than pinned to a fixed line (it moved when the meta line
+        // gained its spacer row).
+        let composer_top = text
+            .lines()
+            .position(|row| row.contains("Ask anything"))
+            .expect("composer placeholder missing") as u16
+            - 1;
         assert!(
-            jump.x > 70 && jump.y == 14,
-            "jump button should sit bottom-right on the chat area's last row above the composer: {jump:?}"
+            jump.x > 70 && jump.y == composer_top - 1,
+            "jump button should sit bottom-right on the chat area's last row above the composer \
+             (composer top {composer_top}): {jump:?}"
         );
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),

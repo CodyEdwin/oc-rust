@@ -383,6 +383,78 @@ Rules:
 - Do not speculate about anything that is not in the conversation.
 - If the conversation is trivial, say so briefly rather than inventing structure.";
 
+/// Ask the model to name the conversation (`/title` with no argument).
+///
+/// One line of prose, no sections, no tools: the reply goes straight into the
+/// session title and the terminal window title, so it must be short, plain and
+/// free of the punctuation that would make it look like a directive.
+pub const TITLE_INSTRUCTION: &str = "\
+Give this conversation a title.
+
+Rules:
+- One line, plain text, 2 to 6 words, at most 60 characters.
+- Name the subject of the work, not the medium: \"Selection highlight clipping\", not \"Fixing the TUI\".
+- No quotes, no trailing punctuation, no \"Title:\" prefix, no markdown.
+- If the conversation has barely started, name what was asked for.
+- Reply with the title and nothing else.";
+
+/// System prompt for a title request: deliberate minimum, since the whole job
+/// is one short line and every extra token is billed on top of the transcript.
+pub fn title_system_prompt(config: &Config) -> String {
+    let user_name = config.user_name();
+    format!(
+        "You are ocr, a low-memory Rust coding agent (author: Cody Reichenbach).\n\
+         You are titling an existing conversation so {user_name} can find it again later.\n\
+         Reply with the title only: no explanation, no quotes, no markdown.\n"
+    )
+}
+
+/// Reduce a model reply to a single usable session title.
+///
+/// Models ignore "reply with the title only" often enough that the reply needs
+/// cleaning rather than trusting: quotes and markdown fences are stripped, a
+/// leading `Title:` label is dropped, the first non-empty line wins (a model
+/// that appends a sentence of explanation gives us the title it put first), and
+/// whitespace is collapsed. The result is capped at 60 characters, which fits
+/// both the session header and the terminal window title, and may be empty —
+/// the caller treats empty as "no title generated" rather than renaming to "".
+pub fn sanitise_generated_title(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    // Strip a markdown heading/fence, then a "Title:"/"Session:" label. The label
+    // is matched case-insensitively: models write "Title:" as often as "title:".
+    let mut text = line.trim_start_matches(['#', '*', '`', '>', '-']).trim();
+    // Quotes, emphasis markers, labels and trailing punctuation all read badly in a
+    // window title and they wrap each other — `**Title:** Foo.` only comes clean if
+    // the peel repeats — so peel until nothing else comes away. The whole pass runs
+    // in the loop, never once before it.
+    loop {
+        let before = text;
+        text = text.trim();
+        for label in ["title:", "title -", "title", "session:", "name:"] {
+            let end = label.len();
+            // `is_char_boundary` keeps a multi-byte title from slicing mid-character.
+            if text.len() >= end && text.is_char_boundary(end) && text[..end].eq_ignore_ascii_case(label) {
+                text = text[end..].trim();
+            }
+        }
+        text = text
+            .trim_start_matches(['*', '`', '_', '"', '\'', '“', '”', '‘', '’'])
+            .trim_end_matches(['*', '`', '_', '"', '\'', '“', '”', '‘', '’'])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if text == before {
+            break;
+        }
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Cap on characters, not bytes: a title may contain non-ASCII.
+    let capped: String = collapsed.chars().take(60).collect();
+    capped.trim().to_string()
+}
+
 /// System prompt for a compaction request.
 ///
 /// Deliberately short and free of tools/memory rules: this is a summarisation
@@ -721,6 +793,36 @@ mod tests {
             fitted[1].text, payload,
             "a large tool result was cut down before the model could read it"
         );
+    }
+
+    /// A model reply becomes a title only after the usual noise is stripped.
+    #[test]
+    fn generated_titles_are_reduced_to_one_clean_line() {
+        // The happy path: plain single line, kept verbatim.
+        assert_eq!(
+            sanitise_generated_title("Selection highlight clipping"),
+            "Selection highlight clipping"
+        );
+        // Quotes and markdown are what models add despite being told not to.
+        assert_eq!(
+            sanitise_generated_title("  \"Fix the footer alignment\"  "),
+            "Fix the footer alignment"
+        );
+        assert_eq!(
+            sanitise_generated_title("## Title: **TUI footer alignment**."),
+            "TUI footer alignment"
+        );
+        // A trailing explanation must not become part of the title.
+        assert_eq!(
+            sanitise_generated_title("Footer alignment\n\nI chose this because the box edge moved."),
+            "Footer alignment"
+        );
+        // Only whitespace or punctuation means "no title", never an empty rename.
+        assert_eq!(sanitise_generated_title("   "), "");
+        assert_eq!(sanitise_generated_title("\"\" ..."), "");
+        // Long replies are capped on characters, not bytes.
+        let long = sanitise_generated_title(&"é".repeat(200));
+        assert_eq!(long.chars().count(), 60);
     }
 
     /// Regression: the drop pass must never delete the answer to the newest

@@ -217,11 +217,28 @@ pub fn select_text(selection: &Selection, lines: &[Line<'static>]) -> String {
 /// `scroll` is the document row the chat pane's first visible row shows, so a
 /// selection expressed in document rows lands on the right screen cells after
 /// any amount of scrolling. Cells outside the pane are skipped.
-pub fn highlight(buffer: &mut ratatui::buffer::Buffer, area: Rect, selection: &Selection, scroll: usize) {
+///
+/// `row_width` gives the **text** width of a document row (the columns its
+/// characters actually occupy, without the blank padding to the right of the
+/// text). A selection that spans several rows must not highlight that trailing
+/// padding: on screen it reads as a bright block running to the pane edge,
+/// which is not what was selected (Cody Reichenbach). A row whose text is
+/// shorter than the drag start, or a row with no text at all, contributes
+/// nothing; a row that ends before the selection starts is left unhighlighted.
+pub fn highlight_with<F>(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    selection: &Selection,
+    scroll: usize,
+    row_width: F,
+) where
+    F: Fn(usize) -> Option<usize>,
+{
     if area.width == 0 || area.height == 0 {
         return;
     }
     let style = selection_style();
+    let last_col = area.width.saturating_sub(1) as usize;
     let (start, end) = selection.corners();
     for row in start.row..=end.row {
         if row < scroll {
@@ -232,20 +249,64 @@ pub fn highlight(buffer: &mut ratatui::buffer::Buffer, area: Rect, selection: &S
             break;
         }
         let y = area.y + screen as u16;
+        // The rightmost column this row really has content in. `None` means the
+        // row is empty: there is nothing to highlight, and painting it anyway is
+        // exactly the blank-block artefact this guards against.
+        let Some(text_width) = row_width(row) else {
+            continue;
+        };
+        if text_width == 0 {
+            continue;
+        }
+        let text_last = text_width - 1;
         let (from, to) = if start.row == end.row {
             (start.col, end.col)
         } else if row == start.row {
-            (start.col, area.width as usize)
+            (start.col, last_col)
         } else if row == end.row {
             (0, end.col)
         } else {
-            (0, area.width as usize)
+            (0, last_col)
         };
-        for col in from..=to.min(area.width.saturating_sub(1) as usize) {
+        // Never past the row's own text, and never past the pane.
+        let to = to.min(text_last).min(last_col);
+        if from > to {
+            // The drag started beyond this row's text (for example in the blank
+            // area after a short line): highlight nothing here rather than the
+            // padding.
+            continue;
+        }
+        for col in from..=to {
             let x = area.x + col as u16;
             buffer[(x, y)].set_style(style);
         }
     }
+}
+
+/// Paint the selection highlight, deriving each row's text width from its spans.
+///
+/// Convenience wrapper over [`highlight_with`] for callers that hold the
+/// rendered `Line`s: the text width of a row is the sum of its span widths,
+/// which is what [`ratatui::layout::Size`] of the text (not the pane) occupies.
+pub fn highlight(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    selection: &Selection,
+    scroll: usize,
+    lines: &[Line<'static>],
+) {
+    highlight_with(buffer, area, selection, scroll, |row| {
+        lines.get(row).map(row_text_width)
+    });
+}
+
+/// Number of terminal columns a rendered row's text occupies (no padding).
+pub fn row_text_width(line: &Line<'static>) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    line.spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum()
 }
 
 /// Encode `text` as an OSC 52 clipboard escape sequence.
@@ -424,6 +485,43 @@ mod tests {
             Line::from(Span::raw("second line")),
             Line::from(Span::raw("third")),
         ]
+    }
+
+    /// The highlight must stop at the row's last character: a drag that ends in
+    /// the blank padding after a short line must not paint an empty bar out to
+    /// the pane edge (the artefact this replaced).
+    #[test]
+    fn the_highlight_stops_at_the_rows_last_character() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buffer = Buffer::empty(area);
+        let blank = buffer[(19, 0)].style();
+        let selection = Selection {
+            anchor: Position { row: 0, col: 0 },
+            head: Position { row: 0, col: 19 },
+            active: false,
+        };
+        // Row 0 is `third` — five columns of text in a twenty column pane.
+        highlight_with(&mut buffer, area, &selection, 0, |row| (row == 0).then_some(5));
+
+        // Every cell of the real text is painted...
+        for col in 0..5 {
+            assert_ne!(
+                buffer[(col, 0)].style(),
+                blank,
+                "column {col} of the text should be highlighted"
+            );
+        }
+        // ...and the fourteen columns of padding after it stay untouched.
+        for col in 5..20 {
+            assert_eq!(
+                buffer[(col, 0)].style(),
+                blank,
+                "column {col} is padding and must not be highlighted"
+            );
+        }
     }
 
     #[test]
