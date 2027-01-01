@@ -113,6 +113,10 @@ All notable changes to `ocr` are documented here. The format follows
 
 ### Added
 
+- **Build version in the TUI header.** The top-left `OC` badge now shows the
+  running build right after it (`OC v0.1.0`) so the current version is visible
+  without `ocr --version`; the figure is compiled in from the crate, never
+  hard-coded, and the title truncation accounts for its width.
 - Prompt history on `Up`/`Down`, a `/` command completion popup, bundled OpenCode
   themes (`theme.rs`), configurable `keybinds` (palette `ctrl+p`, agent cycle
   `shift+tab`, leader chords), the command palette and agent/model/session/theme

@@ -2833,11 +2833,12 @@ impl App {
                 self.status = None;
                 match result {
                     Ok(summary) => {
-                        // The transcript on disk is now the summary alone, so the chat
-                        // pane is rebuilt from it: the whole old scroll is gone and the
-                        // session reads as one compact handoff note. Every future model
-                        // call sends the summary instead of the full history, which is
-                        // where the token saving comes from.
+                        // The transcript on disk is now the checkpoint note plus the
+                        // recent tail, so the chat pane is rebuilt from it: the old
+                        // scroll is gone, the conversation that was in flight is still
+                        // there, and every future model call sends the note plus that
+                        // tail instead of the full history — where the token saving
+                        // comes from.
                         self.session = *session;
                         self.history.clear();
                         self.history_pos = None;
@@ -2846,11 +2847,15 @@ impl App {
                         self.scroll = 0;
                         self.follow = true;
                         self.rebuild_items();
+                        let kept = self.session.messages.len().saturating_sub(1);
                         self.add_system(format!(
-                            "Compacted this conversation into a {}-character handoff note. \
+                            "Compacted this conversation into a {}-character checkpoint note \
+                             and kept the {kept} most recent message{} verbatim. \
                              The previous transcript is kept as `{}.jsonl.bak` in the session \
-                             directory. Future model calls send only the note.",
+                             directory. Future model calls send the note plus that tail, not \
+                             the full history.",
                             summary.chars().count(),
+                            if kept == 1 { "" } else { "s" },
                             self.session.meta.id
                         ));
                         self.refresh_sidebar();
@@ -3287,6 +3292,13 @@ impl App {
                 .fg(pal().bg)
                 .add_modifier(Modifier::BOLD),
         );
+        // Build version right after the badge so the running build is always visible
+        // without an `ocr --version` round trip. Derived from the crate, never hard-coded,
+        // and kept out of the pill so the badge stays the blue "OC" mark.
+        let version = Span::styled(
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(pal().muted),
+        );
         let mut title = truncate(&self.session.meta.title, 48);
         if self.scroll_below > 0 {
             title.push_str(&format!("  ↑ {} lines below", self.scroll_below));
@@ -3296,10 +3308,17 @@ impl App {
             self.session.meta.tokens.total(),
             self.session.meta.short_id()
         );
-        let fixed = 5 + UnicodeWidthStr::width(right.as_str());
+        // `fixed` is everything on the row that is not the title: the badge, the separator
+        // spaces around the version, the version itself and the right-aligned token/session
+        // counter. Truncating the title with it keeps the right edge from overflowing.
+        let fixed = UnicodeWidthStr::width(badge.content.as_ref())
+            + 1
+            + UnicodeWidthStr::width(version.content.as_ref())
+            + 1
+            + UnicodeWidthStr::width(right.as_str());
         let title_width = (rect.width as usize).saturating_sub(fixed).max(8);
         let shown_title = truncate(&title, title_width);
-        let mut spans: Vec<Span<'static>> = vec![badge, Span::raw(" ")];
+        let mut spans: Vec<Span<'static>> = vec![badge, Span::raw(" "), version, Span::raw(" ")];
         if self.running && self.scroll_below == 0 {
             // OpenCode-style title shimmer: a blue highlight sweeps across the title while working.
             for (index, ch) in shown_title.chars().enumerate() {
@@ -5511,8 +5530,15 @@ mod tests {
         let expected_ws = app.runtime.workspace().display().to_string();
 
         let text = render_text(&mut app, 110, 30);
-        // OpenCode-inspired chrome: "OC" badge + session title top bar, clean canvas, raised composer.
+        // OpenCode-inspired chrome: "OC" badge + build version + session title top bar,
+        // clean canvas, raised composer.
         assert!(text.contains("OC"), "{text}");
+        // The header shows the running build version right after the OC badge so the
+        // current build is identifiable from the TUI alone. Derived, never hard-coded.
+        assert!(
+            text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "build version missing from header: {text}"
+        );
         assert!(text.contains("New session"), "{text}");
         assert!(text.contains("Welcome, Cody Reichenbach"), "{text}");
         assert!(text.contains("Ask anything…"), "{text}");
@@ -7883,30 +7909,53 @@ mod tests {
             }
         }
 
-        // The transcript is the note alone, on disk and in the UI.
-        assert_eq!(
-            app.session.messages.len(),
-            1,
-            "chat view must be cleared to the note"
+        // The transcript is the checkpoint note FOLLOWED by the recent tail: the
+        // old turns are summarised, the work in flight stays verbatim.
+        assert!(
+            app.session.messages.len() > 1,
+            "compaction must keep the recent tail, not wipe the conversation"
+        );
+        assert!(
+            app.session.messages.len() < 30,
+            "compaction must still prune the old turns, got {} messages",
+            app.session.messages.len()
         );
         let persisted = runtime.load_session(&app.session.meta.id).unwrap();
-        assert_eq!(persisted.messages.len(), 1, "compaction must persist");
+        assert_eq!(
+            persisted.messages.len(),
+            app.session.messages.len(),
+            "compaction must persist"
+        );
         assert!(
-            app.session.messages[0].text().contains("## Goal"),
-            "the note is kept: {:?}",
+            app.session.messages[0].text().contains("## Work State")
+                && app.session.messages[0]
+                    .text()
+                    .contains("<conversation-checkpoint>"),
+            "the note is a checkpoint: {:?}",
             app.session.messages[0].text()
+        );
+        assert!(
+            app.session.messages.last().unwrap().text().contains("answer 14"),
+            "the newest exchange must survive the compaction: {:?}",
+            app.session.messages.last().unwrap().text()
         );
         // The chat pane no longer scrolls the old conversation. The session title is
         // auto-derived from the first prompt, so it stays in the header; what must be
-        // gone is the transcript body itself.
+        // gone is the oldest transcript body.
         let text = render_text(&mut app, 110, 30);
         assert!(
-            !text.contains("answer 0 ") && !text.contains("answer 14 "),
+            !text.contains("answer 0 "),
             "the old chat must be gone from the view: {text}"
         );
         assert!(
-            text.contains("## Conversation compacted"),
-            "the note is what the chat now shows: {text}"
+            app.items.iter().any(|item| match item {
+                Item::Assistant { text, .. } | Item::User(text) => {
+                    text.contains("Keep the session small")
+                }
+                _ => false,
+            }),
+            "the checkpoint note must be in the chat transcript: {:?}",
+            app.items.len()
         );
         assert!(
             app.notices
@@ -7951,7 +8000,7 @@ mod tests {
                         )
                     } else {
                         let data = json!({"choices": [{"delta": {
-                            "content": "## Goal\nKeep the session small.\n## Done\nCompacted.\n## Open\nNone."
+                            "content": "## Summary\nKeep the session small.\n## Requirements\nKeep the recent tail.\n## Decisions\nCheckpoint plus tail.\n## Work State\nCompacted.\n## Next Move\nNone."
                         }, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
                         .to_string();
                         ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))

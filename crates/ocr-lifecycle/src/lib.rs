@@ -710,6 +710,34 @@ impl Lifecycle {
             state.summary = Some(summary);
         }
         if req.replace {
+            // `replace=true` must be a *replacement*, never a silent deletion. The
+            // BO3 run (`lc-20270101182117-160668`) sent `plan(replace=true, brief=…,
+            // summary=…)` with no `tasks[]` and lost 8 recorded tasks, six of them
+            // already `done`, with only "Plan updated." as warning
+            // (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+            //
+            // So each list is only cleared when the same call supplies its
+            // replacement; otherwise the call is refused and nothing is written.
+            if req.tasks.is_empty() && !state.tasks.is_empty() {
+                return Err(LifecycleError::Invalid(format!(
+                    "replace=true would drop {} existing task(s) without replacing them; \
+                     pass tasks[] with the full list, or omit replace to append to what is there",
+                    state.tasks.len()
+                )));
+            }
+            if req.criteria.is_empty() && !state.criteria.is_empty() {
+                return Err(LifecycleError::Invalid(format!(
+                    "replace=true would drop {} existing acceptance criteria without replacing \
+                     them; pass criteria[] with the full list, or omit replace to append",
+                    state.criteria.len()
+                )));
+            }
+        }
+        // Dropped counts are reported back so a replacement is visible in the reply
+        // instead of being inferred from the rendered state.
+        let mut dropped = 0usize;
+        if req.replace {
+            dropped = state.criteria.len() + state.tasks.len();
             state.criteria.clear();
             state.tasks.clear();
         }
@@ -739,7 +767,12 @@ impl Lifecycle {
                 status: "todo".into(),
             });
         }
-        Ok(format!("Plan updated.\n{}", state.render()))
+        let removed = if req.replace && dropped > 0 {
+            format!("Replaced {dropped} existing item(s).\n")
+        } else {
+            String::new()
+        };
+        Ok(format!("Plan updated.\n{removed}{}", state.render()))
     }
 
     fn task(&self, state: &mut RunState, req: LifecycleRequest) -> Result<String, LifecycleError> {
@@ -1700,5 +1733,75 @@ mod tests {
             !plain.path().join(".gitignore").exists(),
             "no .gitignore is created outside a git repo"
         );
+    }
+
+    /// `plan(replace=true)` without replacement lists must never delete recorded
+    /// work. The BO3 run (`lc-20270101182117-160668`) sent
+    /// `plan(replace=true, brief=…, summary=…)` and silently lost 8 tasks, six of
+    /// them done (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+    #[test]
+    fn plan_replace_without_new_lists_refuses_instead_of_wiping_tasks() {
+        let temp = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new(temp.path());
+        let mut start = req("start");
+        start.goal = Some("Do not lose the plan".into());
+        lc.apply(start).unwrap();
+
+        let mut plan = req("plan");
+        plan.brief = Some("brief".into());
+        plan.summary = Some("summary".into());
+        plan.criteria = vec!["stays done".into()];
+        plan.tasks = vec![
+            TaskInput::Title("first".into()),
+            TaskInput::Title("second".into()),
+        ];
+        lc.apply(plan).unwrap();
+        let mut done = req("task");
+        done.id = Some("t1".into());
+        done.status = Some("done".into());
+        lc.apply(done).unwrap();
+
+        // The destructive shape from the report: replace=true, lists empty.
+        let mut wipe = req("plan");
+        wipe.brief = Some("updated brief".into());
+        wipe.summary = Some("updated summary".into());
+        wipe.replace = true;
+        let err = lc.apply(wipe).unwrap_err().to_string();
+        assert!(
+            err.contains("replace=true would drop"),
+            "must refuse the wipe: {err}"
+        );
+        assert!(err.contains("task"), "{err}");
+
+        // Nothing was lost: both tasks, the done status and the criterion survive.
+        let state = lc.current().unwrap().unwrap();
+        assert_eq!(state.tasks.len(), 2, "tasks survive a refused replace");
+        assert_eq!(state.tasks[0].status, "done", "done status is kept");
+        assert_eq!(state.criteria.len(), 1, "criteria survive too");
+        assert_eq!(state.brief.as_deref(), Some("brief"), "brief unchanged");
+
+        // A real replacement still works and says how much it replaced.
+        let mut real = req("plan");
+        real.replace = true;
+        real.criteria = vec!["one criterion".into()];
+        real.tasks = vec![TaskInput::Title("only task".into())];
+        let msg = lc.apply(real).unwrap();
+        assert!(msg.contains("Replaced 3 existing item(s)"), "{msg}");
+        let state = lc.current().unwrap().unwrap();
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.criteria.len(), 1);
+
+        // Replacing one list while leaving the other untouched is also refused,
+        // so a caller cannot drop criteria by supplying only tasks.
+        let mut partial = req("plan");
+        partial.replace = true;
+        partial.tasks = vec![TaskInput::Title("another".into())];
+        let err = lc.apply(partial).unwrap_err().to_string();
+        assert!(
+            err.contains("acceptance criteria"),
+            "criteria must not be dropped silently: {err}"
+        );
+        let state = lc.current().unwrap().unwrap();
+        assert_eq!(state.criteria.len(), 1, "criteria untouched after refusal");
     }
 }

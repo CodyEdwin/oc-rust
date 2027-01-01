@@ -71,6 +71,22 @@ calling memory recall/remember; pinned memories below are also auto-injected on 
    they hit with `ocr` there (most recent first). Fix or track them. Agents can also
    report upstream OpenCode problems with the `issue` tool (`ocr issues list|show|report`),
    which keeps a durable `<data>/issues.json` tracker.
+9. **Document the defects you hit, offhand — every agent, including read-only ones.**
+   - `~/rsh_issues.md` — anything wrong or surprising in `rsh`, the login shell the `shell`
+     tool runs (`<shell> -c`): parse errors, quoting, shadowing builtins, exit codes.
+     Append at the END as `## Issue N — <one line>` with the exact command, what you saw,
+     what you expected and the workaround.
+   - `~/ocr_issues.md` — anything wrong, surprising or missing in `ocr` itself (TUI, CLI,
+     tools, permissions, provider clients, prompt, lifecycle). Newest entry at the TOP as
+     `## <date> — <one line>` above a `---` rule, matching the entries already there.
+
+   Write the entry the moment you hit the problem, never at the end of the task. Read the
+   file first and extend an existing entry instead of duplicating it; never delete reorder
+   or rewrite another agent's entry. Both files live outside the repo on purpose (an issue
+   log must not dirty a workspace) and both are writable with `write`/`edit`. Upstream
+   OpenCode problems are **not** these files — they go in the `issue` tool. A read-only
+   agent with no write tool still owns the rule: put the exact entry in its reply. The
+   always-injected prompt states the same rule (`## Document the issues you hit`).
 
 ## Verification (run fresh before claiming done)
 

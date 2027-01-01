@@ -394,13 +394,20 @@ impl AgentRuntime {
         Ok(memory.digest(MEMORY_DIGEST_CHARS, Some(session_id))?)
     }
 
-    /// Summarise the whole conversation into one summary message (`/compact`).
+    /// Summarise the earlier conversation and keep the recent tail (`/compact`).
     ///
-    /// One tool-free model call over the *fitted* transcript produces a concise
-    /// summary of what was asked, what was decided and what is still open; the
-    /// session's transcript is then replaced by a single summary message, so every
-    /// later step sends the summary instead of the whole history. That is the
-    /// token saving: after compaction a long session costs what a short one does.
+    /// One tool-free model call over the *fitted* transcript writes a checkpoint
+    /// summary of what was asked, what was decided and what is still open. The
+    /// transcript is then rewritten as that checkpoint **followed by the recent
+    /// messages, verbatim** — the same shape as upstream OpenCode's compaction,
+    /// which keeps a `keep` tail so the work in flight survives. Only the turns
+    /// the summary actually replaces are pruned.
+    ///
+    /// Replacing the whole transcript with the note (what this used to do) made
+    /// `/compact` look like it threw the conversation away: the request being
+    /// worked on, the last tool results and the answer in progress all vanished
+    /// into a prose gist. Keeping the tail is the difference between compacting
+    /// and deleting.
     ///
     /// The pre-compaction transcript stays on disk as `<id>.jsonl.bak` (see
     /// [`ocr_session::SessionStore::replace_messages`]) so nothing is lost.
@@ -469,22 +476,36 @@ impl AgentRuntime {
         }
         // The note is recorded as a USER message, not an assistant one.
         //
-        // This is deliberate: the compacted transcript is the whole history, and it
-        // must be a valid conversation for every provider we speak to. Anthropic
-        // Messages requires the first message to have role `user`; OpenAI and Gemini
-        // tolerate a leading assistant turn but treat it as an odd shape (the model
-        // reads a summary as if it had written it and tried to continue its own
-        // sentence). Recording the note as the operator's brief makes the shape
-        // unambiguous everywhere: one user message holding the handoff note, then
-        // whatever the operator asks next.
+        // This is deliberate: the compacted transcript must be a valid
+        // conversation for every provider we speak to. Anthropic Messages
+        // requires the first message to have role `user`; OpenAI and Gemini
+        // tolerate a leading assistant turn but treat it as an odd shape (the
+        // model reads a summary as if it had written it and tried to continue
+        // its own sentence). Recording the checkpoint as the operator's brief
+        // makes the shape unambiguous everywhere: the checkpoint first, then
+        // the retained tail of the real conversation.
         let mut message = Message::user(prompt::compaction_message(&summary));
         // Provenance: record which model wrote the note, so a later transcript read
         // can tell the handoff note came from a specific model rather than the operator.
         message.model = Some(model.id.clone());
         message.provider = Some(model.provider.clone());
         message.usage = usage;
-        self.session_store
-            .replace_messages(session, vec![message.clone()])?;
+
+        // Keep the recent tail verbatim, the way upstream OpenCode's compaction
+        // keeps a `keep` tail (15 000 tokens by default): the checkpoint
+        // summarises the older history, and the newest exchange stays word for
+        // word so the request in flight, its tool results and the answer being
+        // written are still there. Replacing the whole transcript with the note
+        // alone (what this used to do) is what made `/compact` read as if it had
+        // thrown the conversation away.
+        let tail = prompt::compaction_tail(
+            &session.messages,
+            prompt::compaction_tail_budget(&model, prompt::compaction_chars(&session.messages)),
+        );
+        let mut compacted = Vec::with_capacity(1 + tail.len());
+        compacted.push(message.clone());
+        compacted.extend(tail);
+        self.session_store.replace_messages(session, compacted)?;
         Ok(message)
     }
 

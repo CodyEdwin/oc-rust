@@ -1575,7 +1575,7 @@ async fn compaction_replaces_history_so_the_next_request_is_small() {
                 // The compaction request asks for a summary; the follow-up turn is a
                 // normal answer. Both are plain text here.
                 sse(&[&text_chunk(
-                    "## Goal\nReduce token spend on long runs.\n## Done\nCompacted.\n## Open\nNone.",
+                    "## Summary\nReduce token spend on long runs.\n## Requirements\nCompact without losing the tail.\n## Decisions\nKeep the recent exchange verbatim.\n## Work State\nCompacted.\n## Next Move\nVerify the next request is small.",
                 )])
             }
             _ => (404, "application/json".into(), "{}".into()),
@@ -1605,22 +1605,62 @@ async fn compaction_replaces_history_so_the_next_request_is_small() {
     let before_messages = session.messages.len();
     assert_eq!(before_messages, 24, "the fixture must have a long transcript");
 
-    // One compaction call replaces the transcript with a single summary message.
+    // One compaction call replaces the history with a checkpoint note... plus the
+    // recent tail, exactly like upstream OpenCode's compaction.
     let summary = rt
         .compact_session(&mut session, RunOptions::default())
         .await
         .unwrap();
     assert!(
-        summary.text().contains("## Goal"),
-        "the summary is kept as the transcript: {:?}",
+        summary.text().contains("<conversation-checkpoint>"),
+        "the note is a checkpoint, not a fresh instruction: {:?}",
         summary.text()
     );
-    assert_eq!(session.messages.len(), 1, "the transcript is the note alone");
+    assert!(
+        summary.text().contains("## Work State"),
+        "the summary keeps the upstream section list: {:?}",
+        summary.text()
+    );
+    // The note replaces the OLD history; the newest exchange stays verbatim.
+    assert!(
+        session.messages.len() > 1 && session.messages.len() < before_messages,
+        "compaction must summarise the old turns and keep the recent tail, got {} messages",
+        session.messages.len()
+    );
+    let last = session.messages.last().unwrap();
+    assert!(
+        last.text().contains("answer 11"),
+        "the newest answer must survive compaction: {:?}",
+        last.text()
+    );
+    let kept = session.messages.len() - 1;
+    let total_kept: usize = session.messages[1..]
+        .iter()
+        .map(|m| m.text().chars().count())
+        .sum();
+    // The mock model advertises a 100k context, so the tail budget is
+    // transcript_budget/4 = 55 000 chars. The kept tail must stay inside a bound
+    // of that order, not silently keep the whole history.
+    assert!(
+        kept >= 1 && total_kept <= 60_000,
+        "the kept tail must stay inside its budget, got {total_kept} chars over {kept} messages"
+    );
+    assert!(
+        !session.messages[1..]
+            .iter()
+            .any(|m| m.text().contains("question 0 ")),
+        "the oldest turns must be pruned, not kept: the checkpoint replaces them"
+    );
     let reloaded = rt.load_session(&session.meta.id).unwrap();
     assert_eq!(
         reloaded.messages.len(),
-        1,
-        "compaction is persisted, so a restart does not bring the history back"
+        session.messages.len(),
+        "compaction is persisted, so a restart does not bring the old history back"
+    );
+    assert_eq!(
+        reloaded.messages[0].text(),
+        session.messages[0].text(),
+        "the persisted transcript must start with the checkpoint note"
     );
 
     // Now run a normal turn and inspect what the model was actually sent.
@@ -1647,8 +1687,12 @@ async fn compaction_replaces_history_so_the_next_request_is_small() {
         .body["messages"]
         .to_string();
     assert!(
-        sent.contains("## Goal"),
+        sent.contains("## Work State") && sent.contains("## Summary"),
         "the summary must reach the next request: {sent}"
+    );
+    assert!(
+        sent.contains("answer 11"),
+        "the kept tail must reach the next request too, not just the note: {sent}"
     );
     assert!(
         !sent.contains("question 0 "),

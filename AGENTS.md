@@ -80,6 +80,29 @@ system prompt:
    context.
 3. Never claim something is remembered unless the tool call succeeded.
 
+## Document issues, offhand (every agent)
+
+Every agent — autopilot and read-only alike — records the defects it hits in the
+tooling around it, without being asked:
+
+- **`~/rsh_issues.md`** — anything wrong or surprising in `rsh`, the login shell
+  `$SHELL` and the shell the `shell` tool runs (`<shell> -c`). Append at the END as
+  `## Issue N — <one line>` with the exact command, what you saw, what you expected
+  and the workaround.
+- **`~/ocr_issues.md`** — anything wrong, surprising or missing in `ocr` itself
+  (TUI, CLI, tools, permissions, provider clients, prompt, lifecycle). Newest entry
+  at the TOP as `## <date> — <one line>` above a `---` rule.
+
+Write the entry when you hit the problem, never at the end of the task. Read the file
+first and extend an existing entry instead of duplicating it; never delete, reorder or
+rewrite another agent's entry. Both files live outside the repo on purpose, and both
+are writable with `write`/`edit`. Problems in upstream OpenCode go in the `issue` tool
+(`<data>/issues.json`, `ocr issues`), not these files. A read-only agent with no write
+tool still owns the rule: put the exact entry it would have written in its reply.
+
+The system prompt states the same rule (`## Document the issues you hit`) so it is in
+context for every agent on every call.
+
 When working on this repo with OpenCode or `ocr`, persist project rules (including
 these language rules) in memory so future sessions never guess them.
 

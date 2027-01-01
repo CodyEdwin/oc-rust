@@ -38,8 +38,13 @@ today and what does not.
   and its own config dir (`~/.config/ocr`), and also reads global `~/.config/opencode`
   as the lowest-priority layer. It never writes to OpenCode's own config or database.
 - **Titles** are generated locally from the first prompt (no extra model call).
-- **Context compaction** is deterministic trimming of older tool outputs and text,
-  not LLM-generated summaries.
+- **Context compaction.** `/compact` is one tool-free model call that writes a
+  checkpoint summary of the older conversation and rewrites the transcript as
+  that checkpoint plus the most recent turns kept verbatim — the same shape as
+  upstream OpenCode (checkpoint `<conversation-checkpoint>`, "treat as
+  historical context", retained `keep` tail). The previous transcript stays on
+  disk as `<session>.jsonl.bak`. Steps also trim older tool output and text
+  deterministically when the fitted window overflows.
 
 ## Roadmap
 

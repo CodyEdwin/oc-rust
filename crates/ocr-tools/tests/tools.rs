@@ -355,6 +355,23 @@ async fn bash_reports_exit_codes_stderr_and_timeouts() {
         "timeout took {:?}",
         started.elapsed()
     );
+    // Output printed *before* the kill must survive the timeout instead of
+    // collapsing to "(no output)" (Cody Reichenbach's report, 2027-01-01,
+    // ~/rsh_issues.md issue 3).
+    let out = h
+        .registry
+        .execute(
+            "bash",
+            json!({"command": "echo before-the-kill; sleep 5", "timeout": 1}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("timed out after 1s"), "{out}");
+    assert!(
+        out.contains("before-the-kill"),
+        "pre-timeout output is kept: {out}"
+    );
     // Output is bounded.
     let out = h
         .registry

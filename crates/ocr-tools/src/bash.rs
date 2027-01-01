@@ -83,6 +83,34 @@ fn posix_like_shell(shell: &str) -> bool {
     )
 }
 
+/// Read a child pipe to EOF, keeping at most a bounded prefix in memory.
+///
+/// Generic over the pipe so stdout and stderr share one implementation. The
+/// buffer is capped (the repo's RAM budget is ~8 MiB idle), but the pipe keeps
+/// being drained *past* the cap so the child never blocks on a full pipe — and
+/// whatever it printed before a timeout kill survives.
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < MAX_TOOL_OUTPUT_CHARS * 4 {
+                    let room = MAX_TOOL_OUTPUT_CHARS * 4 - kept.len();
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 /// Run a shell command in the workspace.
 pub struct BashTool;
 
@@ -122,7 +150,7 @@ impl Tool for BashTool {
         // The prologue is prepended to the command (not run in a separate shell):
         // `<shell> -c "<prologue><command>"` keeps one process and one exit code.
         let script = format!("{}{command}", shell_prologue(ctx.shell));
-        let child = Command::new(ctx.shell)
+        let mut child = Command::new(ctx.shell)
             .arg("-c")
             .arg(script)
             .current_dir(ctx.workspace)
@@ -134,17 +162,32 @@ impl Tool for BashTool {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| ToolError::Failed(format!("failed to start shell: {e}")))?;
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
-        let (exit_code, stdout, stderr, timed_out) = match output {
-            Ok(Ok(output)) => (
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(error)) => return Err(ToolError::Failed(format!("command failed to run: {error}"))),
-            Err(_) => (-1, String::new(), String::new(), true),
-        };
+        // Both pipes are drained by their own task so the child can never block on a
+        // full pipe buffer, and so whatever it printed **before** a kill is still
+        // available afterwards. `wait_with_output()` used to throw it all away: a
+        // command killed at the timeout returned "(no output)" even when it had
+        // logged hundreds of lines (Cody Reichenbach's report, 2027-01-01,
+        // ~/rsh_issues.md issue 3).
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_task = tokio::spawn(drain_capped(stdout));
+        let stderr_task = tokio::spawn(drain_capped(stderr));
+        let (exit_code, timed_out) =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+                Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
+                Ok(Err(error)) => {
+                    return Err(ToolError::Failed(format!("command failed to run: {error}")));
+                }
+                Err(_) => {
+                    // Kill the child, then close its pipes so the readers finish. Both
+                    // steps are best effort: the output we already have is the point.
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    (-1, true)
+                }
+            };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
         let mut combined = String::new();
         if !stdout.is_empty() {
             combined.push_str(stdout.trim_end());

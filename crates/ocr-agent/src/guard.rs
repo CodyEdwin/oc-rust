@@ -664,7 +664,9 @@ mod tests {
         assert!(!reply_looks_foreign(
             "The `会话文件` field is written last, see crates/ocr-session/src/lib.rs."
         ));
-        assert!(!reply_looks_foreign("Café and naïve — accented Latin is not drift."));
+        assert!(!reply_looks_foreign(
+            "Café and naïve — accented Latin is not drift."
+        ));
         let (foreign, total) = foreign_script_counts("abc 为稳 定");
         assert_eq!(foreign, 3);
         assert!(total > foreign);

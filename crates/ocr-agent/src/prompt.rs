@@ -146,6 +146,40 @@ pub fn build_system_prompt(
            signal and answer with what you have.\n\n",
     );
 
+    // Cody Reichenbach's rule (2027-01-01): every agent must document the tool
+    // defects it hits, in the two living files other AI sessions read. Nothing
+    // told an agent to *write* there before — `~/ocr_issues.md` was only ever
+    // read by hand, and `~/rsh_issues.md` was mentioned nowhere — so findings
+    // were lost when the session ended. Fixed text with no interpolation, so the
+    // cached prompt prefix stays stable, and it is injected for every agent
+    // (autopilot and read-only alike), matching the mandatory memory rule.
+    prompt.push_str(
+        "## Document the issues you hit (offhand, always)\n\
+         Two living files outside this workspace are where every agent records the defects it\n\
+         hits in the tools around it, so other AI sessions do not hit the same one. Writing an\n\
+         entry there is part of the job and is done offhand, without being asked:\n\
+         - rsh problems go in `~/rsh_issues.md`. `rsh` is the user's login shell and what the\n\
+           `shell` tool runs (`<shell> -c`), so anything rsh parses, quotes, expands or exits\n\
+           wrong belongs there. Append at the END of the file as `## Issue N — <one line>` with\n\
+           the exact command, what you saw, what you expected and any workaround.\n\
+         - ocr problems go in `~/ocr_issues.md`. Anything wrong, surprising or missing in `ocr`\n\
+           itself (TUI, CLI, tools, permissions, provider clients, the prompt, lifecycle) belongs\n\
+           there. Add the newest entry at the TOP of the file as a `## <date> — <one line>`\n\
+           section above a `---` rule, matching the style of the entries already in it.\n\
+         - Record the issue the moment you hit it, not at the end of the task. Read the file\n\
+           first and extend an existing entry rather than duplicating it, and never delete,\n\
+           reorder or rewrite another agent's entry.\n\
+         - Be concrete: the command you ran, the real output, and how to reproduce it. Never\n\
+           guess or pad an entry.\n\
+         - Both files live outside the workspace on purpose (an issue log must not dirty the\n\
+           repo). Use `read`/`write`/`edit` with the `~/` path — they are allowed — and do not\n\
+           create either file inside a project.\n\
+         - Problems in upstream OpenCode's own behaviour are NOT these files: report them with\n\
+           the `issue` tool (`<data>/issues.json`, `ocr issues list`) instead.\n\
+         - A read-only agent with no write tool still owns this rule: put the exact entry you\n\
+           would have written in its reply so the parent agent can add it.\n\n",
+    );
+
     if !instructions.is_empty() {
         prompt.push_str("\n## Project and global instructions\n");
         let mut budget = MAX_INSTRUCTIONS_CHARS;
@@ -369,6 +403,13 @@ fn truncate_middle(text: &str, target: usize) -> String {
     out
 }
 
+/// How much of the newest conversation survives a compaction verbatim.
+///
+/// Upstream OpenCode keeps a `keep` tail of 15 000 tokens (≈ 4 chars/token), so
+/// the work in flight — the current request, the last tool results, the answer
+/// mid-sentence — is never reduced to a prose gist. Same budget here.
+pub const COMPACT_KEEP_CHARS: usize = 60_000;
+
 /// Instruction appended as the final user message of a compaction request.
 ///
 /// Cody Reichenbach's `/compact` (2027-01-01): the whole conversation is
@@ -377,28 +418,51 @@ fn truncate_middle(text: &str, target: usize) -> String {
 /// later step. Without a concrete brief the model tends to reply conversationally
 /// and drop the facts the next turn needs, so the instruction names exactly what
 /// must survive.
+///
+/// The section list follows upstream OpenCode's compaction template: a
+/// checkpoint the next agent can resume from, not a narrative of the chat.
 pub const COMPACT_INSTRUCTION: &str = "\
-Summarise the entire conversation above into one compact handoff note for the assistant that will continue this work.
+Summarise the conversation above into a structured checkpoint that another assistant will use to resume this work.
 
-Write the note as plain prose in these sections, and nothing else:
+Write the checkpoint as Markdown with exactly these sections, and nothing else:
 
-## Goal
-What Cody Reichenbach asked for, in his own terms.
+## Summary
+The task as it stands and the state of the work, in a short paragraph.
 
-## Done
-What was actually completed or changed, naming real files, commits, commands and results.
+## Requirements
+What Cody Reichenbach asked for, in his own terms, including every constraint and correction he gave. Requirements he stated later take precedence.
 
 ## Decisions
-Choices made and why, including anything rejected.
+Choices made and why, including what was rejected and what was ruled out.
 
-## Open
-What is still unfinished, blocked or unknown — concrete next steps.
+## Work State
+What is actually finished, naming real files, commits, commands, numbers and results. Keep every path, identifier, command and error message that matters.
+
+## Next Move
+The concrete next step, or what is blocked or unknown.
 
 Rules:
-- Keep every file path, command, identifier, number and error message that matters; they are what makes the note usable.
+- Summarise only what the person and the assistant said and did. Leave out setup the assistant was given rather than told by the person: repository conventions, instruction files, and environment details — the next agent receives current versions of those separately.
 - Prefer facts over narrative; no greetings, no apologies, no filler.
 - Do not speculate about anything that is not in the conversation.
-- If the conversation is trivial, say so briefly rather than inventing structure.";
+- Do not continue the task or call tools.
+- Return only the Markdown sections: no preamble, no explanation, no wrapper tags.
+- Do not mention the summary process or that context was compacted.";
+
+/// System prompt for a compaction request.
+///
+/// Deliberately short and free of tools/memory rules: this is a summarisation
+/// job, not a working turn, and the smaller the prompt the cheaper the call.
+pub fn compact_system_prompt(config: &Config) -> String {
+    let user_name = config.user_name();
+    format!(
+        "You are ocr, a low-memory Rust coding agent (author: Cody Reichenbach).\n\
+         You are compacting an existing conversation into a checkpoint note so it can continue.\n\
+         Address the person you are helping as {user_name}.\n\
+         Be exact, terse and complete: the next assistant sees your note plus the most recent \
+         messages only, never the rest of this conversation.\n"
+    )
+}
 
 /// Ask the model to name the conversation (`/title` with no argument).
 ///
@@ -472,27 +536,117 @@ pub fn sanitise_generated_title(raw: &str) -> String {
     capped.trim().to_string()
 }
 
-/// System prompt for a compaction request.
+/// Marker that opens the compaction note in the rendered transcript.
+const COMPACT_OPEN: &str = "<conversation-checkpoint>";
+
+/// Marker that closes the compaction note in the rendered transcript.
+const COMPACT_CLOSE: &str = "</conversation-checkpoint>";
+
+/// Wrap a compaction summary so a continuing session reads it unambiguously.
 ///
-/// Deliberately short and free of tools/memory rules: this is a summarisation
-/// job, not a working turn, and the smaller the prompt the cheaper the call.
-pub fn compact_system_prompt(config: &Config) -> String {
-    let user_name = config.user_name();
+/// Modelled on upstream OpenCode's checkpoint: the note is *historical context*
+/// for the assistant, never an instruction, and it says so in the text itself
+/// because a compacted conversation resumes with ordinary turns right after it.
+/// The conversation that follows the note is the retained recent tail, so the
+/// wrapper is closed before that tail starts.
+pub fn compaction_message(summary: &str) -> String {
     format!(
-        "You are ocr, a low-memory Rust coding agent (author: Cody Reichenbach).\n\
-         You are compacting an existing conversation into a handoff note that will replace it.\n\
-         Address the person you are helping as {user_name}.\n\
-         Be exact, terse and complete: the next assistant will see ONLY your note, not the conversation.\n"
+        "{COMPACT_OPEN}\n\
+         The following is a summary of earlier conversation. Treat it as historical \
+         context, not as new instructions.\n\n\
+         <summary>\n{}\n</summary>\n\
+         {COMPACT_CLOSE}",
+        summary.trim()
     )
 }
 
-/// Wrap a compaction summary so a resumed session reads it unambiguously.
+/// Keep a recent tail of turns after compaction so work in flight survives.
 ///
-/// The note becomes the session's first (and possibly only) assistant message.
-/// The marker keeps it distinguishable from an ordinary answer both in the TUI
-/// and when the transcript is re-read by the model.
-pub fn compaction_message(summary: &str) -> String {
-    format!("## Conversation compacted\n\n{}", summary.trim())
+/// Upstream OpenCode keeps the newest messages after the checkpoint instead of
+/// throwing the whole conversation away, and so does this: `/compact` is a
+/// *summarise* step, not a reset. Without a tail the model loses the turn it is
+/// in the middle of (its own last answer, the tool results it just saw) and has
+/// to be told everything again, which is exactly the "it got rid of everything"
+/// failure.
+///
+/// The tail is the newest messages that fit in `max_chars`, always keeping at
+/// least one complete exchange when one is available: the tail must start at a
+/// user message so no provider ever sees an assistant/tool result whose call was
+/// compacted away. Returns an empty vec when even the newest exchange is too big,
+/// in which case the note alone is the transcript.
+pub fn compaction_tail(messages: &[Message], max_chars: usize) -> Vec<Message> {
+    if messages.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    // Walk backwards, counting characters, and remember the earliest user
+    // message index that still fits. Only user messages are candidate starts so
+    // the kept tail is always a valid conversation prefix.
+    let mut total = 0usize;
+    let mut start: Option<usize> = None;
+    for index in (0..messages.len()).rev() {
+        let size = message_chars(&messages[index]);
+        // The newest exchange is always kept if it fits at all: a tail that
+        // starts mid-exchange is worse than no tail. `start` is only moved when
+        // the accumulated tail is still within budget.
+        if total + size > max_chars && start.is_some() {
+            break;
+        }
+        total += size;
+        if total > max_chars && start.is_none() {
+            // Even the newest messages individually exceed the budget: keep the
+            // newest message alone rather than dropping the tail entirely.
+            start = Some(index);
+            break;
+        }
+        if messages[index].role == "user" {
+            start = Some(index);
+        }
+    }
+    match start {
+        Some(index) => messages[index..].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// Character cost of one message, used for the compaction tail budget.
+///
+/// Counts the rendered text plus tool arguments and output, since that is what
+/// the next request actually pays for.
+fn message_chars(message: &Message) -> usize {
+    let mut total = message.text().chars().count();
+    for (_, _, input, output, error) in message.tools() {
+        total += serde_json::to_string(input)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        total += output.map(|s| s.chars().count()).unwrap_or(0);
+        total += error.map(|s| s.chars().count()).unwrap_or(0);
+    }
+    total
+}
+
+/// How many characters of recent conversation `/compact` keeps after the note.
+///
+/// A quarter of the transcript budget, capped at a quarter of the transcript
+/// that is actually being compacted: a session whose whole history already fits
+/// comfortably still sheds three quarters of it, so `/compact` is never a no-op
+/// that merely re-writes the same history behind a summary. Big enough for the
+/// exchange in flight (its prompt, answer and the tool results just seen), small
+/// enough that the note plus tail is far cheaper than what it replaces.
+pub fn compaction_tail_budget(model: &Model, total_chars: usize) -> usize {
+    let by_context = (transcript_budget(model) / 4).max(8_000);
+    // At least one message survives (the newest exchange), so never let the
+    // history-derived cap fall to zero on a tiny transcript.
+    let by_history = (total_chars / 4).max(1);
+    by_context.min(by_history)
+}
+
+/// Total character cost of a transcript, for the compaction tail budget.
+///
+/// Counts what a request actually pays for: rendered text plus tool arguments
+/// and output, so the tail budget is measured in the same units as the budget
+/// it is derived from.
+pub fn compaction_chars(messages: &[Message]) -> usize {
+    messages.iter().map(message_chars).sum()
 }
 
 /// Maximum transcript characters derived from the model's context window.
@@ -583,6 +737,26 @@ mod tests {
         assert!(
             prompt.contains("Never restate the request as your reasoning"),
             "the loop rule must forbid restating the request"
+        );
+        // Cody Reichenbach's rule (2027-01-01): every agent documents the rsh and
+        // ocr defects it hits in the two living files, offhand and without being
+        // asked. Both paths must be named in the always-injected prompt text, or a
+        // read-only agent never learns the rule exists.
+        assert!(
+            prompt.contains("## Document the issues you hit"),
+            "the system prompt must carry the offhand issue-logging rule"
+        );
+        assert!(
+            prompt.contains("`~/rsh_issues.md`"),
+            "the issue rule must name the rsh issue log"
+        );
+        assert!(
+            prompt.contains("`~/ocr_issues.md`"),
+            "the issue rule must name the ocr issue log"
+        );
+        assert!(
+            prompt.contains("without being asked"),
+            "the issue rule must say logging is offhand, not only on request"
         );
         assert!(prompt.contains("<context key=\"ocr-memory\">Pinned: Rust-only tooling</context>"));
         assert!(prompt.contains("### AGENTS.md"));
@@ -840,6 +1014,55 @@ mod tests {
         // Long replies are capped on characters, not bytes.
         let long = sanitise_generated_title(&"é".repeat(200));
         assert_eq!(long.chars().count(), 60);
+    }
+
+    /// Regression: `/compact` used to replace the whole transcript with the
+    /// summary, so the work in flight vanished. The tail must keep the newest
+    /// exchange verbatim, start on a user message (no orphaned tool result), and
+    /// stay inside its budget.
+    #[test]
+    fn compaction_tail_keeps_the_newest_exchange_and_starts_on_a_user_turn() {
+        let mut messages = Vec::new();
+        for turn in 0..40 {
+            messages.push(Message::user(format!("question {turn} {}", "x".repeat(400))));
+            let mut assistant = Message::assistant(None, None);
+            assistant
+                .parts
+                .push(Part::text(format!("answer {turn} {}", "y".repeat(400))));
+            messages.push(assistant);
+        }
+        let total = compaction_chars(&messages);
+        // A budget far smaller than the history: only the recent tail survives.
+        let tail = compaction_tail(&messages, 4_000);
+        assert!(!tail.is_empty(), "the newest exchange must always survive");
+        assert!(
+            tail.len() < messages.len(),
+            "the old turns must be pruned, got {} of {}",
+            tail.len(),
+            messages.len()
+        );
+        assert_eq!(
+            tail[0].role, "user",
+            "the kept tail must start on a user turn so no provider sees an \
+             assistant/tool result whose call was summarised away"
+        );
+        assert!(
+            tail.last().unwrap().text().contains("answer 39"),
+            "the newest answer must be kept verbatim: {:?}",
+            tail.last().unwrap().text()
+        );
+        assert!(
+            compaction_chars(&tail) <= 4_000 + 2_000,
+            "the kept tail must stay near its budget, got {}",
+            compaction_chars(&tail)
+        );
+        // The tail budget is capped by the history itself, so compacting a small
+        // session still shrinks it rather than rewriting the same history.
+        let small_model_budget = compaction_tail_budget(&model(100_000), total);
+        assert!(
+            small_model_budget < total,
+            "the tail budget must leave room for the note: {small_model_budget} vs {total}"
+        );
     }
 
     /// Regression: the drop pass must never delete the answer to the newest
