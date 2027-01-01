@@ -27,6 +27,22 @@ placeholder.
 - Comments are required on modules, public items and non-obvious decisions. Keep
   them accurate when behaviour changes.
 
+## Mid-turn messages (Cody Reichenbach's rule)
+
+A message sent while a turn is already running is **additive, never a supersede**.
+It arrives as a user message at the next step boundary without cancelling the turn.
+
+- Keep doing what you were already doing: same run, plan, phases, tasks, criteria,
+  findings. Fold the new text in as extra scope and carry on.
+- NEVER stop, cancel, restart, re-plan, supersede or start over just because a new
+  message arrived. Only an explicit, strictly-worded instruction ("stop", "cancel
+  that", "abandon the run", "don't do X") may halt or redirect the work.
+- Never call `lifecycle` with `action=start` or `action=block` because of a casual
+  mid-turn message. Extend the active run (`action=task` / `action=criterion`) so
+  nothing already done is lost.
+- Enforced by the `## Mid-turn messages are additive` section that
+  `build_system_prompt` always injects (`crates/ocr-agent/src/prompt.rs`).
+
 ## Memory and CPU discipline
 
 This project exists to use far less memory and CPU than TypeScript/Bun OpenCode.

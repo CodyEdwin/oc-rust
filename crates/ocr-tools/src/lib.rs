@@ -278,6 +278,20 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 /// Existing paths are canonicalized. New paths canonicalize their nearest
 /// existing ancestor and append the remaining components.
 pub fn resolve_in_workspace(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    resolve_path(workspace, raw, false)
+}
+
+/// Resolve `raw` for a mutating tool (`write`/`edit`).
+///
+/// Cody allows the agent to write **outside** the workspace, so unlike reads
+/// this does not require the result to stay under `workspace`. The permission
+/// layer still gates the tool call itself (`ask`/`deny`/`allow`).
+pub fn resolve_for_write(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    resolve_path(workspace, raw, true)
+}
+
+/// Shared path resolution; `allow_outside` relaxes the workspace containment check.
+fn resolve_path(workspace: &Path, raw: &str, allow_outside: bool) -> Result<PathBuf, ToolError> {
     let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| normalize_lexical(workspace));
     let candidate = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
@@ -286,7 +300,7 @@ pub fn resolve_in_workspace(workspace: &Path, raw: &str) -> Result<PathBuf, Tool
     };
     let candidate = normalize_lexical(&candidate);
     if let Ok(existing) = std::fs::canonicalize(&candidate) {
-        if existing.starts_with(&workspace) {
+        if allow_outside || existing.starts_with(&workspace) {
             return Ok(existing);
         }
         return Err(ToolError::Denied(format!(
@@ -311,7 +325,7 @@ pub fn resolve_in_workspace(workspace: &Path, raw: &str) -> Result<PathBuf, Tool
         resolved.push(part);
     }
     let resolved = normalize_lexical(&resolved);
-    if resolved.starts_with(&workspace) {
+    if allow_outside || resolved.starts_with(&workspace) {
         Ok(resolved)
     } else {
         Err(ToolError::Denied(format!(
@@ -388,5 +402,30 @@ mod tests {
         let new_file = resolve_in_workspace(&workspace, "new/dir/file.txt").unwrap();
         assert!(new_file.starts_with(std::fs::canonicalize(&workspace).unwrap()));
         assert!(new_file.ends_with("new/dir/file.txt"));
+    }
+
+    #[test]
+    fn writes_may_target_paths_outside_the_workspace_but_reads_may_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Reads stay confined to the workspace.
+        let denied = resolve_in_workspace(&workspace, outside.join("note.txt").to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("outside the workspace"), "{denied}");
+
+        // Writes (and therefore edits) may escape, absolute or relative.
+        let absolute = resolve_for_write(&workspace, outside.join("note.txt").to_str().unwrap())
+            .expect("absolute outside path should resolve for writes");
+        assert_eq!(absolute, outside.join("note.txt"));
+        let relative = resolve_for_write(&workspace, "../elsewhere/note.txt").unwrap();
+        assert_eq!(relative, outside.join("note.txt"));
+        // In-workspace writes still resolve normally.
+        let inside = resolve_for_write(&workspace, "src/main.rs").unwrap();
+        assert!(inside.starts_with(std::fs::canonicalize(&workspace).unwrap()));
     }
 }

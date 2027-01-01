@@ -15,6 +15,23 @@ All notable changes to `ocr` are documented here. The format follows
   are ignored while the TUI runs. Exiting requires a deliberate double `Ctrl+C`
   (or `Ctrl+D`/`/exit`) on an empty, idle prompt; a panic writes
   `<data>/logs/tui-crash.log`.
+- **TUI hit-testing no longer rescans the transcript every frame.** A click on a
+  tool card used to re-flatten the whole transcript to find its header, burning a
+  full core on long sessions. Header rows are now recorded once when the cached
+  transcript is built and looked up by row index; the live tail is the only thing
+  scanned, and only for the current turn.
+- **Every tool card now collapses to one summary line by default**, including
+  `read` and `edit`, so a long session stays scannable instead of dumping whole
+  files and diffs into the transcript. Click the header to expand; `edit`'s
+  collapsed header shows `(-removed +added)`, and a long `shell` command still
+  stays readable.
+- **Long tool-header summaries wrap instead of being cut off.** Paths and commands
+  that did not fit were ellipsized with `…` on the right like a dead end; they now
+  continue on the next line, and the card's click hitbox covers the wrapped rows.
+- **`write`/`edit` may now target paths outside the workspace**, absolute or
+  relative, as long as the permission layer allows the call. `read`/`glob`/`grep`
+  stay confined to the workspace, so a read still cannot leak files it was not
+  granted.
 - **TUI memory and CPU hog.** The chat view cloned the whole rendered transcript
   twice per frame (`line_cache.clone()` + `lines.clone()` into `Text`); it now
   clones only the visible window. Idle peak RSS stays ~8 MiB and a 645-message
@@ -22,7 +39,21 @@ All notable changes to `ocr` are documented here. The format follows
   core.
 - **Mid-turn steering**: pressing Enter while a turn streams now sends the text
   into the running turn (`AgentRuntime::steer`), drained at the next step
-  boundary as a user message, instead of requiring `Esc` first.
+  boundary as a user message, instead of requiring `Esc` first. The nudge panel
+  renders **inside the live turn at the end of the log** (its arrival position,
+  using the same panel as a normal prompt) rather than above the in-progress turn
+  where follow mode scrolled it out of view; `AgentEvent::UserSteered` carries the
+  text so the confirmation cannot draw a duplicate. A nudge that arrived after the
+  last step boundary is handed back in `TurnOutcome::pending_steers` and re-queued
+  by the TUI as the next prompt, so it neither leaks into an unrelated turn nor
+  disappears.
+- **A mid-turn message is always additive.** The system prompt now carries a fixed
+  `## Mid-turn messages are additive` section: a message sent while a turn runs is
+  folded in as extra scope and the agent keeps its run, plan, phases, tasks,
+  criteria and findings. It only stops, cancels, re-plans or supersedes on an
+  explicit, strictly-worded instruction, and never calls `lifecycle` with
+  `action=start` or `action=block` because of a casual nudge. The wording is static
+  so the prompt-cache prefix stays byte-identical.
 - **Token usage no longer balloons.** Four causes were fixed after a day of
   usage burned far faster than upstream OpenCode:
   1. `fit_transcript` never enforced its budget — every message kept an

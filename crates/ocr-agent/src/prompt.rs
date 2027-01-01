@@ -6,6 +6,29 @@ use ocr_config::{AgentDef, Config, InstructionFile};
 use ocr_provider::{Model, ProviderMessage, Role, ToolCall};
 use ocr_session::{Message, Part, Session};
 
+/// Maximum characters kept for a tool result in the replayed transcript.
+///
+/// Fixed per message so a result is never re-truncated as the session grows
+/// (a moving cap rewrites the middle of an already-cached prompt prefix).
+///
+/// Sized so a full `memory recall` / `read` result survives: at 2 000 chars the
+/// tail of every recall was cut off, so the model could not see what it had
+/// just fetched and re-ran the same query forever (a live session looped
+/// `memory recall` + `lifecycle status` for 1 500+ steps). It stays uniform
+/// across ages on purpose — an age-based allowance re-truncates a message as
+/// it ages and re-bills the whole cached prefix, which is the bug the
+/// fixed per-role caps were introduced to fix.
+pub const TOOL_TEXT_CAP: usize = 12_000;
+
+/// Maximum characters kept for an assistant message in the replayed transcript.
+pub const ASSISTANT_TEXT_CAP: usize = 4_000;
+
+/// Maximum characters kept for any older (non-last-user) message body.
+pub const TEXT_FLOOR_CHARS: usize = 800;
+
+/// Maximum characters kept for a tool call's JSON arguments in the replay.
+pub const MAX_TOOL_ARG_CHARS: usize = 500;
+
 /// Maximum characters reserved for project instructions in the system prompt.
 pub const MAX_INSTRUCTIONS_CHARS: usize = 36_000;
 
@@ -50,6 +73,22 @@ pub fn build_system_prompt(
     let rendered = render_user_name(&agent.prompt, &user_name);
     prompt.push_str(rendered.trim());
     prompt.push_str("\n\n");
+    // Cody Reichenbach's rule: a message he sends mid-turn is additive. The
+    // wording is fixed system-prompt text (never derived from the message) so it
+    // stays prompt-cache stable and applies to every mid-turn user message, even
+    // when a provider rewrites or drops the steered message's framing.
+    prompt.push_str(
+        "## Mid-turn messages are additive\n\
+         Cody Reichenbach may send a message while a turn is running. Such a message is delivered\n\
+         as a user message without cancelling the turn, and it is ALWAYS additive:\n\
+         - Keep doing what you were already doing: same run, plan, phases, tasks, criteria and findings.\n\
+         - Fold the new text in as extra scope, a refinement or a preference, and carry on.\n\
+         - NEVER stop, cancel, restart, re-plan, supersede, replace or start over just because a new message arrived.\n\
+         - Only an explicit, strictly-worded instruction in the new message (for example \"stop\",\n\
+           \"cancel that\", \"abandon the run\", \"don't do X\") may halt or redirect the work.\n\
+         - Never call `lifecycle` with action=start or action=block because of a casual mid-turn message;\n\
+           extend the active run (for example action=task / action=criterion) so nothing already done is lost.\n\n",
+    );
     prompt.push_str(&format!(
         "## Environment\n\
          - Workspace: {}\n\
@@ -138,133 +177,116 @@ pub fn transcript_messages(session: &Session) -> Vec<ProviderMessage> {
 
 /// Fit a transcript into a character budget while preserving message structure.
 ///
-/// Older tool outputs shrink first, then older assistant text, then older user
-/// turns; the newest user prompt is preserved unless it alone exceeds the budget.
+/// Every step is a pure function of the message itself, never of how many
+/// messages follow it or of the running total. That is deliberate: providers
+/// cache the prompt prefix, so a message whose rendered text keeps changing as
+/// it ages re-bills the whole rest of the prompt as fresh input. A message that
+/// survives in the window renders byte-identically on every later step.
+///
+/// The newest user prompt is never dropped, and is only shortened when it alone
+/// exceeds the budget.
 pub fn fit_transcript(mut messages: Vec<ProviderMessage>, max_chars: usize) -> Vec<ProviderMessage> {
     let max_chars = max_chars.max(4_000);
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let last_user_index = messages.iter().rposition(|m| m.role == Role::User);
+
+    // Passes 1-3: fixed per-role caps, applied to every message every step.
+    //
+    for message in &mut messages {
+        match message.role {
+            Role::Tool => {
+                shrink(&mut message.text, TOOL_TEXT_CAP);
+            }
+            Role::Assistant => {
+                shrink(&mut message.text, ASSISTANT_TEXT_CAP);
+            }
+            // User prompts are the operator's own words: keep them whole and
+            // let the drop pass remove whole old turns instead.
+            Role::User => {}
+        }
+        for call in &mut message.tool_calls {
+            shrink(&mut call.arguments, MAX_TOOL_ARG_CHARS);
+        }
+    }
+
     let mut total = total_chars(&messages);
     if total <= max_chars {
         return messages;
     }
 
-    // Pass 1: trim older tool results.
-    let tool_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(i, m)| m.role == Role::Tool && Some(*i) != last_user)
-        .map(|(i, _)| i)
-        .collect();
-    let tool_count = tool_indices.len();
-    for (position, index) in tool_indices.into_iter().enumerate() {
-        if total <= max_chars {
-            break;
-        }
-        // Keep the most recent few tool results larger.
-        let target = if position + 4 >= tool_count { 6_000 } else { 2_000 };
-        if shrink(&mut messages[index].text, target) {
+    // The newest user prompt is itself over budget: shorten it in place rather
+    // than dropping it, since it is the thing the turn is answering.
+    if let Some(index) = last_user_index {
+        if messages[index].text.chars().count() > max_chars / 2 {
+            shrink(&mut messages[index].text, (max_chars / 2).max(1_000));
             total = total_chars(&messages);
         }
     }
-
-    // Pass 2: trim assistant text from oldest to newest.
-    for index in 0..messages.len() {
-        if total <= max_chars {
-            break;
-        }
-        if messages[index].role == Role::Assistant && shrink(&mut messages[index].text, 4_000) {
-            total = total_chars(&messages);
-        }
+    if total <= max_chars {
+        return messages;
     }
 
-    // Pass 3: trim older user/assistant/tool text to a small floor.
-    for index in 0..messages.len() {
-        if total <= max_chars {
-            break;
-        }
-        if Some(index) == last_user {
-            continue;
-        }
-        if shrink(&mut messages[index].text, 800) {
-            total = total_chars(&messages);
-        }
-    }
-
-    // Last resort: the newest user prompt is itself too large (or tool args are huge).
-    if total > max_chars {
-        if let Some(index) = last_user {
-            if messages[index].text.chars().count() > max_chars / 2 {
-                let target = (max_chars / 2).max(1_000);
-                shrink(&mut messages[index].text, target);
-                total = total_chars(&messages);
-            }
-        }
-    }
-    if total > max_chars {
-        for message in &mut messages {
-            if total <= max_chars {
-                break;
-            }
-            for call in &mut message.tool_calls {
-                let before = call.arguments.chars().count();
-                if before > 500 {
-                    call.arguments = truncate_middle(&call.arguments, 500);
-                    total = total.saturating_sub(before.saturating_sub(call.arguments.chars().count()));
-                }
-            }
-        }
-    }
-
-    // Pass 4: drop the oldest messages until the budget is actually met.
+    // Pass 4: drop whole leading turns until the budget is met, rounded up to a
+    // fixed block of messages.
     //
-    // Shrinking alone cannot get under the budget once a session grows past a
-    // few hundred turns: every message keeps an 800-char floor, so a long
-    // session stays far over `max_chars` and the model is re-billed for
-    // hundreds of thousands of prompt tokens on every single step (the
-    // measured cost was a median of ~200k prompt tokens per request). Upstream
-    // OpenCode compacts instead of replaying everything, so do the same: keep
-    // the most recent messages (and always the newest user prompt), dropping
-    // whole old exchanges from the front.
-    if total > max_chars {
+    // Shrinking alone cannot get under budget once a session grows past a few
+    // hundred turns: every message keeps a floor, so a long session stays far
+    // over `max_chars` and the model is re-billed for hundreds of thousands of
+    // prompt tokens on every step (measured median: ~200k prompt tokens per
+    // request). Upstream OpenCode compacts instead of replaying everything, so
+    // do the same: keep the most recent messages and always the newest prompt.
+    //
+    // Rounding the number of dropped messages up to a multiple of DROP_BLOCK
+    // makes the window front a step function: it holds still for many steps and
+    // then jumps once. Without it the front crept forward on almost every
+    // request (measured: 47% of steps on a real 3,260-request session), and
+    // because the drop is anchored at message 0 (an append-only history never
+    // moves it) the surviving prefix is byte-identical in between. On that
+    // session the 13% of requests that carried a fresh prefix accounted for 94%
+    // of all fresh input tokens.
+    const DROP_BLOCK: usize = 16;
+    let mut dropped = 0usize;
+    while total > max_chars || dropped % DROP_BLOCK != 0 {
+        // Recompute: draining from the front shifts every later index, and a
+        // stale index would let the newest user prompt be dropped.
         let last_user_index = messages.iter().rposition(|m| m.role == Role::User);
-        let mut dropped = 0usize;
-        while total > max_chars {
-            // Never drop the newest user prompt; stop when only it is left.
-            let Some(index) = (0..messages.len()).find(|index| {
-                Some(*index) != last_user_index && *index != last_user_index.unwrap_or(usize::MAX)
-            }) else {
-                break;
-            };
-            // Drop a leading run of messages that start at a user message or
-            // tool result so the history keeps a valid shape: never lead with
-            // an assistant tool-call that has no preceding prompt, and never
-            // lead with a tool result whose call was dropped.
-            let mut end = index + 1;
-            while end < messages.len() && Some(end) != last_user_index && messages[end].role != Role::User {
-                // Keep the first non-user message only when it is an
-                // assistant turn with its own tool results attached.
-                if messages[end].role == Role::Assistant && messages[end].tool_calls.is_empty() {
-                    break;
-                }
-                end += 1;
-            }
-            total = total.saturating_sub(
-                messages[index..end]
-                    .iter()
-                    .map(|m| {
-                        m.text.chars().count()
-                            + m.tool_calls
-                                .iter()
-                                .map(|c| c.name.chars().count() + c.arguments.chars().count())
-                                .sum::<usize>()
-                    })
-                    .sum::<usize>(),
-            );
-            messages.drain(index..end);
-            dropped += end - index;
-            if dropped > 10_000 {
+        // Only messages BEFORE the newest user prompt may be dropped: that
+        // prompt and everything after it (the answer being produced) are the
+        // turn in flight. Searching the whole vec let the quantized drop step
+        // past the prompt and delete the answer it was answering with.
+        let search_end = last_user_index.unwrap_or(messages.len());
+        if search_end == 0 {
+            // Only the newest user prompt is left: nothing more can be dropped.
+            break;
+        }
+        let index = 0;
+        // Drop a leading run so the history keeps a valid shape: never lead
+        // with an assistant tool call that has no preceding prompt, and never
+        // lead with a tool result whose call was dropped.
+        let mut end = index + 1;
+        while end < messages.len() && Some(end) != last_user_index && messages[end].role != Role::User {
+            // Keep the first non-user message only when it is an assistant turn
+            // with its own tool results attached.
+            if messages[end].role == Role::Assistant && messages[end].tool_calls.is_empty() {
                 break;
             }
+            end += 1;
+        }
+        total = total.saturating_sub(
+            messages[index..end]
+                .iter()
+                .map(|m| {
+                    m.text.chars().count()
+                        + m.tool_calls
+                            .iter()
+                            .map(|c| c.name.chars().count() + c.arguments.chars().count())
+                            .sum::<usize>()
+                })
+                .sum::<usize>(),
+        );
+        messages.drain(index..end);
+        dropped += end - index;
+        if dropped > 10_000 {
+            break;
         }
     }
     messages
@@ -375,6 +397,20 @@ mod tests {
         );
         assert!(prompt.contains("Always address the person you are helping as Cody Reichenbach"));
         assert!(prompt.contains("MUST use the `memory` tool"));
+        // Cody Reichenbach's nudge rule: a mid-turn message is additive and must
+        // never make the agent stop or supersede the run it is in.
+        assert!(
+            prompt.contains("## Mid-turn messages are additive"),
+            "the system prompt must carry the mid-turn nudge rule"
+        );
+        assert!(
+            prompt.contains("NEVER stop, cancel, restart, re-plan, supersede, replace"),
+            "the nudge rule must forbid stopping or superseding the run"
+        );
+        assert!(
+            prompt.contains("Only an explicit, strictly-worded instruction"),
+            "the nudge rule must require a strictly-worded instruction to halt work"
+        );
         assert!(prompt.contains("<context key=\"ocr-memory\">Pinned: Rust-only tooling</context>"));
         assert!(prompt.contains("### AGENTS.md"));
         assert!(prompt.contains("Use Rust for build scripts."));
@@ -491,10 +527,149 @@ mod tests {
         );
     }
 
+    /// The transcript window must not advance on every step.
+    ///
+    /// Dropping just enough to fit meant the next step pushed the history over
+    /// budget again, so the first message changed on ~47% of steps. Providers
+    /// cache on the prompt prefix, so every shift re-billed the whole history
+    /// as fresh input: 424 of 3,259 real requests carried 94% of all fresh
+    /// input tokens. Rounding the drop count up to a fixed block of leading
+    /// runs makes the window front a step function: it holds still for several
+    /// steps, then jumps once.
+    #[test]
+    fn window_start_stays_stable_across_steps() {
+        let budget = 24_000usize;
+        let mut messages: Vec<ProviderMessage> = Vec::new();
+        let mut firsts: Vec<String> = Vec::new();
+        for turn in 0..120 {
+            messages.push(ProviderMessage::user(format!("user turn {turn}")));
+            messages.push(ProviderMessage::assistant(
+                format!("assistant answer {turn} {}", "y".repeat(400)),
+                None,
+                vec![],
+            ));
+            let fitted = fit_transcript(messages.clone(), budget);
+            if let Some(first) = fitted.first() {
+                firsts.push(first.text.clone());
+            }
+        }
+        let mut shifts = 0usize;
+        for pair in firsts.windows(2) {
+            if pair[0] != pair[1] {
+                shifts += 1;
+            }
+        }
+        assert!(
+            shifts * 3 < firsts.len(),
+            "window advanced on {shifts} of {} steps (expected well under a third)",
+            firsts.len()
+        );
+    }
+
+    /// A message that is once in the window must never be re-truncated as it ages.
+    ///
+    /// The older caps depended on how many messages followed (a bigger allowance
+    /// for the most recent tool results, and a "stop as soon as we fit" loop), so
+    /// a message's rendered text changed while it sat in the middle of the cached
+    /// prefix. Only the newest messages may still be growing.
+    #[test]
+    fn surviving_messages_keep_a_stable_rendered_text() {
+        let budget = 24_000usize;
+        let json = "{\"path\":\"a/b.rs\"}";
+        let mut messages: Vec<ProviderMessage> = Vec::new();
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut churn = 0usize;
+        for turn in 0..120 {
+            messages.push(ProviderMessage::user(format!("user turn {turn}")));
+            messages.push(ProviderMessage::assistant(
+                format!("assistant answer {turn} {}", "y".repeat(400)),
+                None,
+                vec![ocr_provider::ToolCall {
+                    id: format!("c{turn}"),
+                    name: "read".into(),
+                    arguments: json.to_string(),
+                }],
+            ));
+            messages.push(ProviderMessage::tool_result(
+                format!("c{turn}"),
+                "shell",
+                format!("tool output {turn} {}", "z".repeat(6_000)),
+            ));
+            let fitted = fit_transcript(messages.clone(), budget);
+            for message in &fitted {
+                // Key by the stable identity prefix of the message text.
+                let key: String = message.text.chars().take(48).collect();
+                if let Some(previous) = seen.get(&key) {
+                    if previous != &message.text {
+                        churn += 1;
+                    }
+                } else {
+                    seen.insert(key, message.text.clone());
+                }
+            }
+        }
+        assert_eq!(churn, 0, "older messages were re-truncated {churn} times");
+    }
+
     #[test]
     fn transcript_budget_scales_and_clamps() {
         assert_eq!(transcript_budget(&model(1_000)), 24_000);
         assert!(transcript_budget(&model(200_000)) > 100_000);
         assert_eq!(transcript_budget(&model(10_000_000)), 320_000);
+    }
+
+    /// Regression: a big `memory recall` result must reach the model whole.
+    ///
+    /// The cap used to be 2 000 chars, so the tail of every recall was cut off.
+    /// The model could not see the memory it had just fetched, re-ran the same
+    /// query, and looped (`memory recall` + `lifecycle status` for 1 500+ steps
+    /// in a live session).
+    #[test]
+    fn large_tool_result_reaches_the_model_whole() {
+        let payload = "m".repeat(8_000);
+        let messages = vec![
+            ProviderMessage::user("what is the state?".to_string()),
+            ProviderMessage::tool_result("c1", "memory", payload.clone()),
+        ];
+        let fitted = fit_transcript(messages, 320_000);
+        assert_eq!(fitted.len(), 2);
+        assert_eq!(
+            fitted[1].text, payload,
+            "a large tool result was cut down before the model could read it"
+        );
+    }
+
+    /// Regression: the drop pass must never delete the answer to the newest
+    /// user prompt. Searching the whole vec let the quantized drop step past
+    /// the prompt and drop the messages after it.
+    #[test]
+    fn dropping_never_removes_the_answer_to_the_newest_prompt() {
+        let mut messages = Vec::new();
+        for turn in 0..400 {
+            messages.push(ProviderMessage::user(format!("user turn {turn}")));
+            messages.push(ProviderMessage::assistant(
+                format!("assistant answer {turn} {}", "y".repeat(2_000)),
+                None,
+                vec![],
+            ));
+            messages.push(ProviderMessage::tool_result(
+                format!("c{turn}"),
+                "shell",
+                format!("tool output {turn} {}", "z".repeat(8_000)),
+            ));
+        }
+        // A budget small enough that dropping must happen, but where the newest
+        // turn alone still fits.
+        let fitted = fit_transcript(messages, 60_000);
+        let text = fitted
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("user turn 399"), "newest user prompt dropped");
+        assert!(
+            text.contains("assistant answer 399"),
+            "the answer to the newest prompt was dropped"
+        );
     }
 }

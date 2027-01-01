@@ -342,6 +342,10 @@ enum LivePart {
     Text(String),
     /// Index into `LiveAssistant::tool_store`.
     Tool(usize),
+    /// A mid-turn steering nudge the user sent while the turn was streaming.
+    /// Rendered inline at the position it was sent (bottom of the log), like
+    /// OpenCode's steered user message, so it is visible while the turn runs.
+    User(String),
 }
 
 impl LiveAssistant {
@@ -375,6 +379,25 @@ impl LiveAssistant {
         self.tool_store.push(tool);
         let index = self.tool_store.len() - 1;
         self.parts.push(LivePart::Tool(index));
+    }
+
+    /// Record a mid-turn steering nudge at its arrival position.
+    ///
+    /// Nudges belong to the live turn, not to the static transcript: `items` is the
+    /// snapshot from the start of the turn, so pushing the panel there would draw it
+    /// *above* the entire in-progress turn (off-screen in a long turn) instead of at
+    /// the bottom where the user just typed it.
+    fn push_user(&mut self, text: &str) -> usize {
+        self.parts.push(LivePart::User(text.to_string()));
+        self.parts.len() - 1
+    }
+
+    /// True when a nudge with exactly this text is already shown in the live turn,
+    /// so a confirmation event never draws the same message twice.
+    fn has_user(&self, text: &str) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, LivePart::User(existing) if existing == text))
     }
 
     /// All tool calls seen so far, in arrival order.
@@ -428,6 +451,93 @@ struct ScrollbarGeometry {
     thumb_h: u16,
 }
 
+/// Cached render of the static transcript plus the index of every collapsible
+/// tool header row.
+///
+/// Hit-testing a click on a tool card used to rescan (and re-flatten) the whole
+/// transcript on every frame, which made long sessions burn a full core. The
+/// row indices are stable for as long as the cache is valid, so both the frame
+/// and the click handler can look them up in O(1).
+struct LineCache {
+    version: u64,
+    width: usize,
+    verbose: bool,
+    /// Rendered static rows.
+    lines: Vec<Line<'static>>,
+    /// `(call_id, first row, row count)` for every collapsible tool header in
+    /// `lines`. Recorded once while building the cache so hit-testing each frame
+    /// is a lookup instead of a full-transcript rescan.
+    header_rows: Vec<(String, usize, usize)>,
+}
+
+impl LineCache {
+    /// True when this cache was built for the given render inputs.
+    fn matches(&self, version: u64, width: usize, verbose: bool) -> bool {
+        self.version == version && self.width == width && self.verbose == verbose
+    }
+}
+
+/// Locate every collapsible tool header row inside an already-rendered transcript.
+///
+/// Runs once per cache rebuild (not per frame). Each entry is
+/// `(call_id, first row, row count)`; the count covers wrapped continuation
+/// lines so clicking any line of a long header toggles its card.
+fn collect_header_rows(items: &[Item], lines: &[Line<'static>]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for item in items {
+        let Item::Assistant { tools, .. } = item else {
+            continue;
+        };
+        for tool in tools {
+            // The header row starts with an arrow (`▸` collapsed, `▾` expanded);
+            // match on the icon+name body so a card stays clickable either way.
+            let body = format!("{} {}", tool_icon(&tool.name), display_tool_name(&tool.name));
+            let Some(index) = find_header_row(lines, cursor, &body) else {
+                continue;
+            };
+            cursor = index + 1;
+            // Wrapped header continuations are indented; count them so the hit
+            // box covers every line the header actually occupies.
+            let mut count = 1usize;
+            while index + count < lines.len() && starts_indented(&lines[index + count]) {
+                count += 1;
+            }
+            out.push((tool.call_id.clone(), index, count));
+        }
+    }
+    out
+}
+
+/// First row at or after `from` whose plain text starts with `needle`.
+fn find_header_row(lines: &[Line<'static>], from: usize, needle: &str) -> Option<usize> {
+    (from.min(lines.len())..lines.len()).find(|&index| line_starts_with(&lines[index], needle))
+}
+
+/// True when a line begins with the given prefix (ignoring styling).
+///
+/// Tool headers start with a disclosure arrow (`▸` collapsed, `▾` expanded),
+/// so the arrow is skipped when comparing.
+fn line_starts_with(line: &Line<'static>, needle: &str) -> bool {
+    let mut seen = String::new();
+    for span in &line.spans {
+        seen.push_str(span.content.as_ref());
+        if seen.len() >= needle.len() + 2 {
+            break;
+        }
+    }
+    let seen = seen.trim_start_matches(['▸', '▾', ' ']);
+    seen.starts_with(needle)
+}
+
+/// True when a rendered row is an indented continuation of the row above.
+fn starts_indented(line: &Line<'static>) -> bool {
+    match line.spans.first() {
+        Some(span) => span.content.starts_with(' ') && !span.content.trim().is_empty(),
+        None => false,
+    }
+}
+
 struct App {
     runtime: Arc<AgentRuntime>,
     session: Session,
@@ -460,18 +570,20 @@ struct App {
     scroll_below: usize,
     /// Bumped whenever `items` changes so the wrapped/highlighted static transcript can be cached.
     items_version: u64,
-    /// Cached rendered lines for the static transcript: (version, width, verbose, lines).
-    line_cache: Option<(u64, usize, bool, Vec<Line<'static>>)>,
+    /// Cached rendered lines for the static transcript plus the row index of
+    /// every collapsible tool header, built once per `items_version`.
+    line_cache: Option<LineCache>,
     /// Scrollbar track/thumb geometry from the last frame.
     scrollbar: Option<ScrollbarGeometry>,
     /// Row offset inside the thumb while dragging it with the mouse.
     scrollbar_drag: Option<u16>,
     /// Clickable "↓ Jump to latest" rect shown above the composer while scrolled up.
     jump_button: Option<Rect>,
-    /// Bash tool call ids that the user expanded by clicking (collapsed by default like OpenCode).
-    expanded_shells: std::collections::BTreeSet<String>,
-    /// Visible bash header hitboxes from the last frame: (call_id, rect).
-    shell_hits: Vec<(String, Rect)>,
+    /// Tool call ids the user expanded by clicking. Every tool card except
+    /// `edit` starts collapsed to one summary line, like OpenCode.
+    expanded_tools: std::collections::BTreeSet<String>,
+    /// Visible tool header hitboxes from the last frame: (call_id, rect).
+    tool_hits: Vec<(String, Rect)>,
     /// Modal dialog stack; the last entry has keyboard focus.
     dialogs: Vec<dialog::Dialog>,
     /// Key binding table resolved from `keybinds` config with OpenCode defaults.
@@ -541,8 +653,8 @@ impl App {
             scrollbar: None,
             scrollbar_drag: None,
             jump_button: None,
-            expanded_shells: std::collections::BTreeSet::new(),
-            shell_hits: Vec::new(),
+            expanded_tools: std::collections::BTreeSet::new(),
+            tool_hits: Vec::new(),
             dialogs: Vec::new(),
             keybinds: keybinds::Keybinds::default(),
             pending_keys: Vec::new(),
@@ -753,6 +865,36 @@ impl App {
         }
     }
 
+    /// Put nudges that never reached the model back in front of the user.
+    ///
+    /// Called when a turn fails: the optimistically rendered panel is dropped with
+    /// the live turn, so the text is restored to the prompt editor (rather than
+    /// auto-sent, which could loop on a persistently failing turn) and Cody can
+    /// press Enter again. Multiple nudges keep their arrival order.
+    fn restore_unsent_nudges(&mut self, nudges: &[String]) {
+        if nudges.is_empty() {
+            return;
+        }
+        let restored = nudges.join("\n");
+        // Insert at the cursor, keeping any draft text the user has already typed:
+        // pad with a space when the insertion point is mid-word.
+        let needs_space = self
+            .input
+            .get(self.cursor.wrapping_sub(1))
+            .is_some_and(|c| !c.is_whitespace());
+        if needs_space {
+            self.input.insert(self.cursor, ' ');
+            self.cursor += 1;
+        }
+        self.insert_text(&restored);
+        // A space separates the restored nudge from a draft that follows it.
+        if self.input.get(self.cursor).is_some_and(|c| !c.is_whitespace()) {
+            self.input.insert(self.cursor, ' ');
+            self.cursor += 1;
+        }
+        self.add_system("Unsent nudge returned to the prompt (the turn ended before the model read it).");
+    }
+
     /// Byte/char index of the start of the cursor's logical line.
     fn line_start(&self) -> usize {
         self.input[..self.cursor]
@@ -899,15 +1041,15 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((call_id, _)) = self.shell_hits.iter().find(|(_, rect)| {
+                if let Some((call_id, _)) = self.tool_hits.iter().find(|(_, rect)| {
                     mouse.column >= rect.x
                         && mouse.column < rect.x.saturating_add(rect.width)
                         && mouse.row >= rect.y
                         && mouse.row < rect.y.saturating_add(rect.height)
                 }) {
                     let call_id = call_id.clone();
-                    if !self.expanded_shells.remove(&call_id) {
-                        self.expanded_shells.insert(call_id);
+                    if !self.expanded_tools.remove(&call_id) {
+                        self.expanded_tools.insert(call_id);
                     }
                     // Rebuild the cached transcript so the clicked card expands/collapses.
                     self.items_version = self.items_version.wrapping_add(1);
@@ -1623,16 +1765,22 @@ impl App {
                     self.input.clear();
                     self.cursor = 0;
                     self.push_history(&prompt);
-                    self.runtime.steer(&prompt).await;
-                    // Show the steering prompt immediately, like a normal user message, so the
-                    // transcript reflects what the model is about to receive.
-                    self.items.push(Item::User(prompt.clone()));
-                    self.items_version = self.items_version.wrapping_add(1);
-                    self.status = Some(("Steered into the running turn".into(), false));
-                    self.add_system(format!(
-                        "Steered: {}. The assistant sees this at its next step without cancelling the turn.",
-                        truncate(&prompt, 80)
-                    ));
+                    // Render the nudge inside the live turn, at its arrival position (the
+                    // bottom of the log). Pushing it into `items` would put it *above* the
+                    // whole in-progress turn, i.e. off-screen while follow mode pins the
+                    // bottom — which is exactly what hid every nudge Cody sent.
+                    if self.runtime.steer(&prompt) {
+                        if let Some(live) = self.live.as_mut() {
+                            live.push_user(&prompt);
+                        }
+                        self.follow = true;
+                        self.status = Some(("Steered into the running turn".into(), false));
+                    } else {
+                        // The turn ended between our check and this key press: queue it so the
+                        // Finished handler sends it as the next prompt instead of losing it.
+                        self.queued.push_back(prompt);
+                        self.status = Some(("Queued — sending when the turn ends".into(), false));
+                    }
                 } else {
                     self.input.clear();
                     self.cursor = 0;
@@ -1931,6 +2079,13 @@ impl App {
                 self.rebuild_items();
                 match result {
                     Ok(outcome) => {
+                        // A nudge typed during the last step had no step boundary left to
+                        // consume it. The runtime hands it back instead of leaving it in the
+                        // inbox for the next turn; re-queue it so it goes out as the next
+                        // prompt instead of vanishing.
+                        for steer in outcome.pending_steers.iter().rev() {
+                            self.queued.push_front(steer.clone());
+                        }
                         let tokens = outcome.usage.total();
                         self.status = Some((
                             format!(
@@ -1944,6 +2099,11 @@ impl App {
                         ));
                     }
                     Err(error) => {
+                        // The turn failed, so any nudge queued during it never reached the
+                        // model. recover_nudge() pulls it back out of the runtime inbox and
+                        // returns it to the prompt editor instead of letting it vanish.
+                        let unsent = self.runtime.take_steering();
+                        self.restore_unsent_nudges(&unsent);
                         self.add_system(format!("Turn failed: {error}"));
                         self.status = Some(("Turn failed — see conversation".into(), true));
                     }
@@ -1992,9 +2152,14 @@ impl App {
                 live.finish_tool(&call_id, &name, output, is_error);
             }
             AgentEvent::Usage(usage) => self.turn_usage = Some(usage),
-            // The steered prompt is already shown optimistically; the persisted user message
-            // arrives with the turn's session, so nothing extra to render here.
-            AgentEvent::UserSteered { .. } => {}
+            // The nudge is already rendered optimistically in the live turn. Confirming it
+            // here only adds the panel when the steer came from another surface (e.g. the
+            // CLI or a resumed turn), so the message is never duplicated or dropped.
+            AgentEvent::UserSteered { text, .. } => {
+                if !live.has_user(&text) {
+                    live.push_user(&text);
+                }
+            }
             AgentEvent::StepFinished { .. } | AgentEvent::TurnFinished { .. } | AgentEvent::Error(_) => {}
         }
     }
@@ -2411,23 +2576,35 @@ impl App {
         // right edge acts as a scrollbar thumb.
         // Cache the wrapped/highlighted static transcript so streaming redraws only rebuild the
         // live tail (important for long auto-resumed chats and high token rates).
-        let cache_hit = matches!(
-            &self.line_cache,
-            Some((version, width, verbose, _))
-                if *version == self.items_version && *width == inner_width && *verbose == self.verbose
-        );
+        let cache_hit = self
+            .line_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches(self.items_version, inner_width, self.verbose));
         if !cache_hit {
             let mut static_lines: Vec<Line<'static>> = Vec::new();
+            // Record where every collapsible tool header lands while the transcript is
+            // built, so per-frame hit-testing is a lookup instead of a full-transcript
+            // rescan (that scan was the TUI's main CPU cost on long chats).
             for item in &self.items {
                 push_item_lines(
                     &mut static_lines,
                     item,
                     inner_width,
                     self.verbose,
-                    &self.expanded_shells,
+                    &self.expanded_tools,
                 );
             }
-            self.line_cache = Some((self.items_version, inner_width, self.verbose, static_lines));
+            // Record where every collapsible tool header landed while the transcript is
+            // already in hand. Per-frame hit-testing then becomes a lookup instead of a
+            // full-transcript rescan (that scan was the TUI's main CPU cost on long chats).
+            let header_rows = collect_header_rows(&self.items, &static_lines);
+            self.line_cache = Some(LineCache {
+                version: self.items_version,
+                width: inner_width,
+                verbose: self.verbose,
+                lines: static_lines,
+                header_rows,
+            });
         }
         // Only the cached static transcript is kept between frames; the live tail and the
         // visible window are rebuilt per frame. Cloning the whole cached transcript on every
@@ -2440,13 +2617,13 @@ impl App {
                 inner_width,
                 self.spinner,
                 self.verbose,
-                &self.expanded_shells,
+                &self.expanded_tools,
             );
         }
         let static_count = self
             .line_cache
             .as_ref()
-            .map(|(_, _, _, cached)| cached.len())
+            .map(|cache| cache.lines.len())
             .unwrap_or(0);
         let total = static_count + live_lines.len();
         let max_scroll = total.saturating_sub(inner_height);
@@ -2467,7 +2644,7 @@ impl App {
             let cached: &[Line<'static>] = self
                 .line_cache
                 .as_ref()
-                .map(|(_, _, _, cached)| cached.as_slice())
+                .map(|cache| cache.lines.as_slice())
                 .unwrap_or(&[]);
             let visible = inner_height.min(total - scroll.min(total));
             let mut rows: Vec<Line<'static>> = Vec::with_capacity(visible.saturating_add(1));
@@ -2523,67 +2700,56 @@ impl App {
             self.scrollbar = None;
             self.scrollbar_drag = None;
         }
-        // Hit-test bash headers: scan rendered lines in tool order and map visible headers to rows.
-        let mut shells: Vec<String> = Vec::new();
-        for item in &self.items {
-            if let Item::Assistant { tools, .. } = item {
-                shells.extend(
-                    tools
-                        .iter()
-                        .filter(|t| t.name == "shell" || t.name == "bash")
-                        .map(|t| t.call_id.clone()),
-                );
+        // Hit-test tool headers using the row indices recorded with the cached
+        // transcript. This used to rescan and re-flatten the whole transcript on
+        // every frame, which burned a full core on long sessions.
+        let mut tool_hits = Vec::new();
+        if let Some(cache) = &self.line_cache {
+            for (call_id, first, count) in &cache.header_rows {
+                // Only the part of a header that is actually on screen needs a hitbox.
+                let end = first + count;
+                let visible_start = scroll.max(*first);
+                let visible_end = (scroll + inner_height).min(end);
+                if visible_start >= visible_end {
+                    continue;
+                }
+                let row = area.y + (visible_start - scroll) as u16;
+                tool_hits.push((
+                    call_id.clone(),
+                    Rect {
+                        x: content.x,
+                        y: row,
+                        width: content.width.max(1),
+                        height: (visible_end - visible_start) as u16,
+                    },
+                ));
             }
         }
+        // The live turn's cards are only the current turn, so scanning just those
+        // rows is cheap; the cached transcript above is never rescanned.
         if let Some(live) = &self.live {
-            shells.extend(
-                live.tools()
-                    .iter()
-                    .filter(|t| t.name == "shell" || t.name == "bash")
-                    .map(|t| t.call_id.clone()),
-            );
-        }
-        let mut shell_hits = Vec::new();
-        let mut cursor = 0usize;
-        // Search the cached static rows plus the live tail without materializing a combined
-        // transcript (the visible window above is only a per-frame slice).
-        let static_rows: &[Line<'static>] = self
-            .line_cache
-            .as_ref()
-            .map(|(_, _, _, cached)| cached.as_slice())
-            .unwrap_or(&[]);
-        let find_header = |from: usize, needle: &str| -> Option<usize> {
-            (from..total).find(|&index| {
-                let line = if index < static_rows.len() {
-                    &static_rows[index]
-                } else {
-                    &live_lines[index - static_rows.len()]
+            let static_len = self
+                .line_cache
+                .as_ref()
+                .map(|cache| cache.lines.len())
+                .unwrap_or(0);
+            let mut cursor = static_len;
+            for tool in live.tools() {
+                let needle = format!("{} {}", tool_icon(&tool.name), display_tool_name(&tool.name));
+                let Some(index) = (cursor..total).find(|&index| {
+                    live_lines
+                        .get(index - static_len)
+                        .is_some_and(|line| line_starts_with(line, &needle))
+                }) else {
+                    continue;
                 };
-                line.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    .starts_with(needle)
-            })
-        };
-        for call_id in shells {
-            let arrow = if self.expanded_shells.contains(&call_id) {
-                "▾"
-            } else {
-                "▸"
-            };
-            // Header renders the model-facing tool name `shell`; match the legacy
-            // `bash` label too so resumed transcripts stay clickable.
-            let needle = format!("{arrow} ▶ shell");
-            if let Some(index) = find_header(cursor.min(total), &needle) {
                 cursor = index + 1;
                 if index >= scroll && index < scroll + inner_height {
-                    let row = area.y + (index - scroll) as u16;
-                    shell_hits.push((
-                        call_id,
+                    tool_hits.push((
+                        tool.call_id.clone(),
                         Rect {
                             x: content.x,
-                            y: row,
+                            y: area.y + (index - scroll) as u16,
                             width: content.width.max(1),
                             height: 1,
                         },
@@ -2591,7 +2757,7 @@ impl App {
                 }
             }
         }
-        self.shell_hits = shell_hits;
+        self.tool_hits = tool_hits;
     }
 
     /// Draw the clickable "↓ Jump to latest" pill at the bottom-right of the chat area while scrolled up.
@@ -2954,28 +3120,10 @@ fn push_item_lines(
     item: &Item,
     width: usize,
     verbose: bool,
-    expanded_shells: &std::collections::BTreeSet<String>,
+    expanded_tools: &std::collections::BTreeSet<String>,
 ) {
     match item {
-        Item::User(text) => {
-            // OpenCode-style raised prompt box with a blue accent bar on the left.
-            let panel = Style::default().bg(pal().raised);
-            let blank = || Line::from(Span::styled(" ".repeat(width), panel));
-            let wrapped = wrap_text(text, width.saturating_sub(4).max(8));
-            lines.push(blank());
-            for line in &wrapped {
-                let pad = width.saturating_sub(3 + UnicodeWidthStr::width(line.as_str()));
-                lines.push(Line::from(vec![
-                    Span::styled(" ▌ ", Style::default().fg(pal().accent).bg(pal().raised)),
-                    Span::styled(
-                        format!("{line}{}", " ".repeat(pad)),
-                        Style::default().fg(pal().text).bg(pal().raised),
-                    ),
-                ]));
-            }
-            lines.push(blank());
-            lines.push(Line::from(""));
-        }
+        Item::User(text) => push_user_panel(lines, text, width),
         Item::Assistant {
             text,
             reasoning,
@@ -2989,7 +3137,7 @@ fn push_item_lines(
                 width,
                 None,
                 verbose,
-                expanded_shells,
+                expanded_tools,
             );
         }
         Item::System(text) => {
@@ -3013,6 +3161,30 @@ fn push_item_lines(
     }
 }
 
+/// Render one user prompt as the OpenCode-style raised panel.
+///
+/// Shared by static prompts and mid-turn steering nudges so a nudge looks exactly
+/// like a normal prompt at the end of the log.
+fn push_user_panel(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    // OpenCode-style raised prompt box with a blue accent bar on the left.
+    let panel = Style::default().bg(pal().raised);
+    let blank = || Line::from(Span::styled(" ".repeat(width), panel));
+    let wrapped = wrap_text(text, width.saturating_sub(4).max(8));
+    lines.push(blank());
+    for line in &wrapped {
+        let pad = width.saturating_sub(3 + UnicodeWidthStr::width(line.as_str()));
+        lines.push(Line::from(vec![
+            Span::styled(" ▌ ", Style::default().fg(pal().accent).bg(pal().raised)),
+            Span::styled(
+                format!("{line}{}", " ".repeat(pad)),
+                Style::default().fg(pal().text).bg(pal().raised),
+            ),
+        ]));
+    }
+    lines.push(blank());
+    lines.push(Line::from(""));
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Ordered parts of a live assistant turn, rendered as they arrived.
 fn push_live_lines(
@@ -3021,7 +3193,7 @@ fn push_live_lines(
     width: usize,
     spinner: usize,
     verbose: bool,
-    expanded_shells: &std::collections::BTreeSet<String>,
+    expanded_tools: &std::collections::BTreeSet<String>,
 ) {
     let mut first = true;
     for part in &live.parts {
@@ -3030,8 +3202,16 @@ fn push_live_lines(
             LivePart::Text(text) => push_text_lines(lines, text, width),
             LivePart::Tool(index) => {
                 if let Some(tool) = live.tool_store.get(*index) {
-                    push_tool_block(lines, tool, &mut first, width, verbose, spinner, expanded_shells);
+                    push_tool_block(lines, tool, &mut first, width, verbose, spinner, expanded_tools);
                 }
+            }
+            // A steering nudge renders inline at the point it was sent, using the
+            // same panel as a normal prompt so it reads as part of the conversation.
+            LivePart::User(text) => {
+                push_user_panel(lines, text, width);
+                // The panel is a full block like any other part, so the next tool card
+                // starts its own group instead of continuing the one above the nudge.
+                first = true;
             }
         }
     }
@@ -3101,7 +3281,7 @@ fn push_assistant_lines(
     width: usize,
     spinner: Option<usize>,
     verbose: bool,
-    expanded_shells: &std::collections::BTreeSet<String>,
+    expanded_tools: &std::collections::BTreeSet<String>,
 ) {
     let mut first = true;
     if !reasoning.trim().is_empty() {
@@ -3149,7 +3329,7 @@ fn push_assistant_lines(
             width,
             verbose,
             spinner.unwrap_or(0),
-            expanded_shells,
+            expanded_tools,
         );
     }
     if text.is_empty() && reasoning.is_empty() && tools.is_empty() {
@@ -3182,7 +3362,7 @@ fn tool_icon(name: &str) -> &'static str {
         "webfetch" => "↯",
         "memory" => "◆",
         "lifecycle" => "⟳",
-        "read" => "▸",
+        "read" => "▤",
         _ => "⚙",
     }
 }
@@ -3204,10 +3384,21 @@ fn push_tool_header(
         Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
     ));
     if !target.is_empty() {
-        let used = UnicodeWidthStr::width(label.as_str()) + 1;
-        let available = width.saturating_sub(used + 1).max(8);
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(truncate(target, available), target_style));
+        let label_width = UnicodeWidthStr::width(label.as_str());
+        let available = width.saturating_sub(label_width + 1).max(8);
+        // Wrap a long summary onto continuation lines indented under the label
+        // instead of cutting it off with `…`, so the full path/command is readable.
+        let wrapped = wrap_text(target, available);
+        if let Some(first) = wrapped.first() {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(first.clone(), target_style));
+        }
+        lines.push(Line::from(spans));
+        let indent = " ".repeat(label_width + 1);
+        for line in wrapped.iter().skip(1) {
+            lines.push(Line::from(Span::styled(format!("{indent}{line}"), target_style)));
+        }
+        return;
     }
     lines.push(Line::from(spans));
 }
@@ -3544,23 +3735,56 @@ fn push_tool_block(
     width: usize,
     verbose: bool,
     spinner: usize,
-    expanded_shells: &std::collections::BTreeSet<String>,
+    expanded_tools: &std::collections::BTreeSet<String>,
 ) {
-    match tool.name.as_str() {
-        "edit" => push_edit_tool(lines, tool, first, width, verbose, spinner),
-        "write" => push_write_tool(lines, tool, first, width, verbose, spinner),
-        "shell" | "bash" => push_bash_tool(
+    // Every tool card starts collapsed to one clickable summary line, like
+    // OpenCode: `read`/`shell`/`edit` bodies only appear after the user clicks
+    // the header, so a long session stays scannable. `verbose` only controls how
+    // much detail an expanded card shows, never whether it starts open.
+    let expanded = expanded_tools.contains(&tool.call_id);
+    if !expanded {
+        let icon = tool_icon(&tool.name);
+        let target = collapsed_target(tool);
+        push_tool_header(
             lines,
-            tool,
             first,
+            &format!("▸ {icon}"),
+            &display_tool_name(&tool.name),
+            &target,
+            Style::default().fg(pal().text),
             width,
-            verbose,
-            spinner,
-            expanded_shells.contains(&tool.call_id),
-        ),
-        "read" => push_read_tool(lines, tool, first, width, verbose, spinner),
-        _ => push_generic_tool(lines, tool, first, width, verbose, spinner),
+        );
+        return;
     }
+    let arrow = "▾ ";
+    match tool.name.as_str() {
+        "edit" => push_edit_tool(lines, tool, first, arrow, width, verbose, spinner),
+        "write" => push_write_tool(lines, tool, first, arrow, width, verbose, spinner),
+        "shell" | "bash" => push_bash_tool(lines, tool, first, arrow, width, verbose, spinner),
+        "read" => push_read_tool(lines, tool, first, arrow, width, verbose, spinner),
+        _ => push_generic_tool(lines, tool, first, arrow, width, verbose, spinner),
+    }
+}
+
+/// Canonical tool name shown in the header (`bash` is a legacy alias of `shell`).
+fn display_tool_name(name: &str) -> String {
+    match name {
+        "shell" | "bash" => "shell".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One-line summary used when a tool card is collapsed.
+fn collapsed_target(tool: &ToolView) -> String {
+    if tool.name == "shell" || tool.name == "bash" {
+        let command = arg_str(&tool.input, "command").unwrap_or("");
+        return if command.is_empty() {
+            "(empty command)".to_string()
+        } else {
+            command.to_string()
+        };
+    }
+    tool_target_summary(tool)
 }
 
 /// Tool call with no special body: smart header summary + formatted output.
@@ -3568,6 +3792,7 @@ fn push_generic_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
     first: &mut bool,
+    arrow: &str,
     width: usize,
     verbose: bool,
     spinner: usize,
@@ -3577,7 +3802,7 @@ fn push_generic_tool(
     push_tool_header(
         lines,
         first,
-        icon,
+        &format!("{arrow}{icon}"),
         &tool.name,
         &target,
         Style::default().fg(pal().text),
@@ -3628,6 +3853,20 @@ fn tool_target_summary(tool: &ToolView) -> String {
                 .map(|g| format!("  include={g}"))
                 .unwrap_or_default();
             format!("/{pattern}/  in {path}{include}")
+        }
+        "write" => {
+            let path = arg_str(args, "path").unwrap_or("?");
+            let lines = arg_str(args, "content").map(|c| c.lines().count()).unwrap_or(0);
+            format!("{path}  ({lines} line{})", if lines == 1 { "" } else { "s" })
+        }
+        "edit" => {
+            let path = arg_str(args, "path").unwrap_or("?");
+            let old = arg_str(args, "oldString").unwrap_or("");
+            let new = arg_str(args, "newString").unwrap_or("");
+            let diff = diff_lines(old, new);
+            let removed = diff.iter().filter(|(tag, _)| *tag == '-').count();
+            let added = diff.iter().filter(|(tag, _)| *tag == '+').count();
+            format!("{path}  (-{removed} +{added})")
         }
         "list" => arg_str(args, "path").unwrap_or(".").to_string(),
         "todowrite" => {
@@ -3798,6 +4037,7 @@ fn push_edit_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
     first: &mut bool,
+    arrow: &str,
     width: usize,
     verbose: bool,
     spinner: usize,
@@ -3820,7 +4060,7 @@ fn push_edit_tool(
     push_tool_header(
         lines,
         first,
-        "✎",
+        &format!("{arrow}✎"),
         "edit",
         &header_target,
         Style::default().fg(pal().text),
@@ -3901,6 +4141,7 @@ fn push_write_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
     first: &mut bool,
+    arrow: &str,
     width: usize,
     verbose: bool,
     spinner: usize,
@@ -3917,7 +4158,7 @@ fn push_write_tool(
     push_tool_header(
         lines,
         first,
-        "✎",
+        &format!("{arrow}✎"),
         "write",
         &header_target,
         Style::default().fg(pal().text),
@@ -3976,34 +4217,16 @@ fn push_bash_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
     first: &mut bool,
+    arrow: &str,
     width: usize,
     verbose: bool,
     spinner: usize,
-    expanded: bool,
 ) {
     let command = arg_str(&tool.input, "command").unwrap_or("");
     let timeout = tool.input.get("timeout").and_then(Value::as_u64);
-    let icon = if expanded { "▾ ▶" } else { "▸ ▶" };
-    if !expanded {
-        // Collapsed like OpenCode: one clickable summary line; click to expand command + output.
-        let target = if command.is_empty() {
-            "(empty command)".to_string()
-        } else {
-            command.to_string()
-        };
-        push_tool_header(
-            lines,
-            first,
-            icon,
-            "shell",
-            &target,
-            Style::default().fg(pal().text),
-            width,
-        );
-        return;
-    }
+    let icon = format!("{arrow}▶");
     let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
-    push_tool_header(lines, first, icon, "shell", &target, style_dim(), width);
+    push_tool_header(lines, first, &icon, "shell", &target, style_dim(), width);
     // Show the full command on its own shell-prompt line with shell syntax colors.
     push_code_line(
         lines,
@@ -4084,6 +4307,7 @@ fn push_read_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolView,
     first: &mut bool,
+    arrow: &str,
     width: usize,
     verbose: bool,
     spinner: usize,
@@ -4092,7 +4316,7 @@ fn push_read_tool(
     push_tool_header(
         lines,
         first,
-        "▸",
+        &format!("{arrow}▤"),
         "read",
         &target,
         Style::default().fg(pal().text),
@@ -4243,7 +4467,7 @@ mod tests {
     use ocr_config::{Config, Paths};
     use ratatui::backend::TestBackend;
     use serde_json::json;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -4298,6 +4522,11 @@ mod tests {
         };
         let app = App::new(runtime, session, options, tx, "Cody Reichenbach");
         (app, rx)
+    }
+
+    /// Every tool card id in `tools`, for tests that want the expanded view.
+    fn expanded_all(tools: &[ToolView]) -> std::collections::BTreeSet<String> {
+        tools.iter().map(|t| t.call_id.clone()).collect()
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -4382,7 +4611,21 @@ mod tests {
             is_error: false,
         });
         let text = render_text(&mut app, 120, 32);
-        assert!(text.contains("line one"), "{text}");
+        // Tool cards start collapsed: the header is visible, the output is not
+        // until the card is clicked (or the user turns on /verbose).
+        assert!(text.contains("▸ ▤ read README.md"), "{text}");
+        assert!(!text.contains("line one"), "{text}");
+        let hit = app
+            .tool_hits
+            .first()
+            .cloned()
+            .expect("read header hitbox missing");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.1.x + 3,
+            row: hit.1.y,
+            modifiers: KeyModifiers::NONE,
+        });
 
         // Permission modal overlays the UI and shows the tool and target.
         let (respond, _decision_rx) = oneshot::channel();
@@ -4618,7 +4861,7 @@ mod tests {
             100,
             None,
             true,
-            &Default::default(),
+            &expanded_all(&tools),
         );
         let verbose_text: String = verbose_lines
             .iter()
@@ -4672,10 +4915,149 @@ mod tests {
         );
     }
 
+    /// A gated Go mock: the first chat completion stays in flight (counted in
+    /// `streaming_permits`) until `release()` is called, so a test can type a
+    /// mid-turn nudge while the turn is genuinely streaming.
+    struct GatedGo {
+        url: String,
+        streaming: Arc<AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl GatedGo {
+        /// Number of chat requests currently parked on the gate.
+        fn streaming_permits(&self) -> usize {
+            self.streaming.load(Ordering::SeqCst)
+        }
+
+        /// Let the parked first chat completion answer (calls a tool, so the turn
+        /// reaches a step boundary where the queued nudge is drained).
+        fn release(&self) {
+            self.gate.add_permits(64);
+        }
+    }
+
+    async fn mock_go_gated() -> GatedGo {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streaming = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0usize));
+        let streaming_task = streaming.clone();
+        let gate_task = gate.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let chat_calls = chat_calls.clone();
+                let streaming = streaming_task.clone();
+                let gate = gate_task.clone();
+                tokio::spawn(async move {
+                    let Some(path) = read_request_path(&mut stream).await else {
+                        return;
+                    };
+                    let (content_type, body) =
+                        go_response(&path, &chat_calls, Some((&streaming, &gate))).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        GatedGo {
+            url: format!("http://{addr}"),
+            streaming,
+            gate,
+        }
+    }
+
+    /// Read one HTTP/1.1 request from `stream` and return its path once the body
+    /// has been drained (the mocks ignore request bodies).
+    async fn read_request_path(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.lines();
+        let mut first = lines.next().unwrap_or_default().split_whitespace();
+        let _method = first.next();
+        let path = first.next().unwrap_or("").to_string();
+        let mut len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + len {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(path)
+    }
+
+    /// Response body for the Go mock: a static catalog, a two-step chat script
+    /// (tool call then answer) and `{}` for anything else. When a gate is given
+    /// the first chat call parks until the test releases it.
+    async fn go_response(
+        path: &str,
+        chat_calls: &AtomicUsize,
+        gate: Option<(&AtomicUsize, &tokio::sync::Semaphore)>,
+    ) -> (&'static str, String) {
+        if path == "/v1/models" {
+            return (
+                "application/json",
+                json!({"data": [{
+                    "id": "deepseek-v4.1-flash", "name": "DeepSeek", "recommended_api": "chat-completions",
+                    "api": {"chat-completions": {}}, "limit": {"context": 100000, "output": 10000},
+                    "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}}
+                }]})
+                .to_string(),
+            );
+        }
+        if path != "/openai/v1/chat/completions" {
+            return ("application/json", "{}".into());
+        }
+        // `fetch_add` (not a Mutex guard) keeps this future `Send`, so the mock can
+        // park on the gate across an await point inside `tokio::spawn`.
+        let n = chat_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            if let Some((streaming, gate)) = gate {
+                // Tell the test the call is in flight, then wait to be released.
+                streaming.fetch_add(1, Ordering::SeqCst);
+                let _ = gate.acquire().await;
+            }
+            let data = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_ui", "function": {"name": "write", "arguments": "{\"path\":\"ui.txt\",\"content\":\"from tui\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string();
+            ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))
+        } else {
+            let data = json!({"choices": [{"delta": {"content": "UI done, Cody Reichenbach."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 3}}).to_string();
+            ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))
+        }
+    }
+
     async fn mock_go() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let chat_calls = Arc::new(StdMutex::new(0usize));
+        let chat_calls = Arc::new(AtomicUsize::new(0usize));
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -4683,64 +5065,10 @@ mod tests {
                 };
                 let chat_calls = chat_calls.clone();
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end;
-                    loop {
-                        let n = match stream.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => n,
-                        };
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let mut lines = head.lines();
-                    let mut first = lines.next().unwrap_or_default().split_whitespace();
-                    let _method = first.next();
-                    let path = first.next().unwrap_or("").to_string();
-                    let mut len = 0usize;
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                len = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    while buf.len() < header_end + len {
-                        let n = match stream.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
-                        };
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let (content_type, body) = if path == "/v1/models" {
-                        (
-                            "application/json",
-                            json!({"data": [{
-                                "id": "deepseek-v4.1-flash", "name": "DeepSeek", "recommended_api": "chat-completions",
-                                "api": {"chat-completions": {}}, "limit": {"context": 100000, "output": 10000},
-                                "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}}
-                            }]})
-                            .to_string(),
-                        )
-                    } else if path == "/openai/v1/chat/completions" {
-                        let mut count = chat_calls.lock().unwrap();
-                        *count += 1;
-                        let n = *count;
-                        drop(count);
-                        let data = if n == 1 {
-                            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_ui", "function": {"name": "write", "arguments": "{\"path\":\"ui.txt\",\"content\":\"from tui\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).to_string()
-                        } else {
-                            json!({"choices": [{"delta": {"content": "UI done, Cody Reichenbach."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 3}}).to_string()
-                        };
-                        ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))
-                    } else {
-                        ("application/json", "{}".into())
+                    let Some(path) = read_request_path(&mut stream).await else {
+                        return;
                     };
+                    let (content_type, body) = go_response(&path, &chat_calls, None).await;
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -4818,8 +5146,9 @@ mod tests {
         let text = render_text(&mut app, 120, 34);
         assert!(text.contains("Create ui.txt"), "{text}");
         assert!(text.contains("UI done, Cody Reichenbach."), "{text}");
-        assert!(text.contains("write"), "{text}");
-        assert!(text.contains("from tui"), "{text}");
+        // The write card is collapsed to its header; the file content itself is
+        // asserted on disk above, and stays available by clicking the card.
+        assert!(text.contains("▸ ✎ write ui.txt"), "{text}");
         assert!(text.contains("Done in 2 step(s)"), "{text}");
         assert!(!text.contains("Working"), "{text}");
 
@@ -4900,13 +5229,33 @@ mod tests {
             &mut lines,
             "Applying the fix",
             "",
-            &[edit],
+            std::slice::from_ref(&edit),
             100,
             None,
             true,
-            &Default::default(),
+            &expanded_all(std::slice::from_ref(&edit)),
         );
         let text = flatten(&lines);
+        // Collapsed by default: the header shows the change summary, not the diff.
+        {
+            let mut collapsed_lines = Vec::new();
+            push_assistant_lines(
+                &mut collapsed_lines,
+                "Applying the fix",
+                "",
+                std::slice::from_ref(&edit),
+                100,
+                None,
+                true,
+                &Default::default(),
+            );
+            let collapsed = flatten(&collapsed_lines);
+            assert!(collapsed.contains("✎ edit src/lib.rs  (-1 +1)"), "{collapsed}");
+            assert!(
+                !collapsed.contains("- let x = 1;"),
+                "collapsed edit must not dump the diff: {collapsed}"
+            );
+        }
         assert!(text.contains("✎ edit src/lib.rs  (-1 +1)"), "{text}");
         assert!(
             text.contains("- let x = 1;"),
@@ -4945,8 +5294,9 @@ mod tests {
             is_error: false,
             done: true,
         };
+        let write_open = expanded_all(std::slice::from_ref(&write));
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[write], 100, None, true, &Default::default());
+        push_assistant_lines(&mut lines, "", "", &[write], 100, None, true, &write_open);
         let text = flatten(&lines);
         assert!(text.contains("✎ write notes/a.txt  (2 lines)"), "{text}");
         assert!(
@@ -5018,7 +5368,7 @@ mod tests {
             100,
             None,
             false,
-            &Default::default(),
+            &expanded_all(std::slice::from_ref(&big_edit)),
         );
         let compact_text = flatten(&compact);
         assert!(compact_text.contains("more diff line(s)"), "{compact_text}");
@@ -5031,11 +5381,11 @@ mod tests {
             &mut verbose,
             "",
             "",
-            &[big_edit],
+            std::slice::from_ref(&big_edit),
             100,
             None,
             true,
-            &Default::default(),
+            &expanded_all(std::slice::from_ref(&big_edit)),
         );
         let verbose_text = flatten(&verbose);
         assert!(
@@ -5052,17 +5402,9 @@ mod tests {
             is_error: false,
             done: true,
         };
+        let memory_open = expanded_all(std::slice::from_ref(&memory));
         let mut lines = Vec::new();
-        push_assistant_lines(
-            &mut lines,
-            "",
-            "",
-            &[memory],
-            100,
-            None,
-            true,
-            &Default::default(),
-        );
+        push_assistant_lines(&mut lines, "", "", &[memory], 100, None, true, &memory_open);
         let text = flatten(&lines);
         assert!(
             text.contains("◆ memory remember · preference · Rust only"),
@@ -5078,8 +5420,9 @@ mod tests {
             is_error: false,
             done: true,
         };
+        let grep_open = expanded_all(std::slice::from_ref(&grep));
         let mut lines = Vec::new();
-        push_assistant_lines(&mut lines, "", "", &[grep], 100, None, true, &Default::default());
+        push_assistant_lines(&mut lines, "", "", &[grep], 100, None, true, &grep_open);
         let text = flatten(&lines);
         assert!(text.contains("⌕ grep /fn main/  in src  include=*.rs"), "{text}");
         assert!(text.contains("src/main.rs:1: fn main() {"), "{text}");
@@ -5305,10 +5648,12 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("src/parser.rs"), "{text}");
-        assert!(text.contains("fn parse(input: &str) -> usize {"), "{text}");
-        assert!(text.contains("- let end = len - 1;"), "{text}");
-        assert!(text.contains("+ let end = len;"), "{text}");
-        assert!(text.contains("Edited src/parser.rs"), "{text}");
+        // Both tool cards start collapsed to a one-line header; their bodies only
+        // appear after a click.
+        assert!(text.contains("▸ ▤ read src/parser.rs"), "{text}");
+        assert!(text.contains("▸ ✎ edit src/parser.rs  (-1 +1)"), "{text}");
+        assert!(!text.contains("- let end = len - 1;"), "{text}");
+        assert!(!text.contains("+ let end = len;"), "{text}");
         // The current agent/model carried over into the composer meta line.
         assert!(text.contains("Autopilot"), "{text}");
         assert!(text.contains("Deepseek V4.1 Flash"), "{text}");
@@ -5458,7 +5803,7 @@ mod tests {
             "collapsed shell must hide output: {collapsed}"
         );
         let hit = app
-            .shell_hits
+            .tool_hits
             .first()
             .cloned()
             .expect("bash header hitbox missing");
@@ -5481,7 +5826,7 @@ mod tests {
                 && expanded.contains("all 82 tests passed"),
             "expanded shell must show command/output: {expanded}"
         );
-        let hit = app.shell_hits.first().cloned().unwrap();
+        let hit = app.tool_hits.first().cloned().unwrap();
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: hit.1.x + 3,
@@ -5492,6 +5837,555 @@ mod tests {
         assert!(
             !recollapsed.contains("all 82 tests passed"),
             "second click should collapse again: {recollapsed}"
+        );
+    }
+
+    #[test]
+    fn every_tool_card_collapses_except_edit() {
+        let cases: Vec<(ToolView, &str, &str)> = vec![
+            (
+                ToolView {
+                    call_id: "c_read".into(),
+                    name: "read".into(),
+                    input: json!({"path": "src/lib.rs"}),
+                    output: Some("   1| fn main() {}".into()),
+                    is_error: false,
+                    done: true,
+                },
+                "▸ ▤ read src/lib.rs",
+                "fn main()",
+            ),
+            (
+                ToolView {
+                    call_id: "c_write".into(),
+                    name: "write".into(),
+                    input: json!({"path": "a.txt", "content": "hello\n"}),
+                    output: Some("Created a.txt".into()),
+                    is_error: false,
+                    done: true,
+                },
+                "▸ ✎ write a.txt  (1 line)",
+                "+ hello",
+            ),
+            (
+                ToolView {
+                    call_id: "c_grep".into(),
+                    name: "grep".into(),
+                    input: json!({"pattern": "fn main", "path": "src"}),
+                    output: Some("src/main.rs:1: fn main() {}".into()),
+                    is_error: false,
+                    done: true,
+                },
+                "▸ ⌕ grep /fn main/  in src",
+                "src/main.rs:1:",
+            ),
+        ];
+        for (tool, header, body) in cases {
+            let collapsed = {
+                let mut lines = Vec::new();
+                push_assistant_lines(
+                    &mut lines,
+                    "",
+                    "",
+                    std::slice::from_ref(&tool),
+                    100,
+                    None,
+                    true,
+                    &Default::default(),
+                );
+                flatten(&lines)
+            };
+            assert!(
+                collapsed.contains(header),
+                "collapsed header missing: {collapsed}"
+            );
+            assert!(
+                !collapsed.contains(body),
+                "collapsed card leaked body: {collapsed}"
+            );
+
+            let open = expanded_all(std::slice::from_ref(&tool));
+            let mut lines = Vec::new();
+            push_assistant_lines(
+                &mut lines,
+                "",
+                "",
+                std::slice::from_ref(&tool),
+                100,
+                None,
+                true,
+                &open,
+            );
+            let expanded = flatten(&lines);
+            assert!(
+                expanded.contains(header.trim_start_matches("▸ ").trim()),
+                "{expanded}"
+            );
+            assert!(expanded.contains(body), "expanded card hid body: {expanded}");
+        }
+
+        // `edit` also starts collapsed: a long diff would otherwise dominate the
+        // transcript. Its header summarises the change as (-removed +added).
+        let edit = ToolView {
+            call_id: "c_edit".into(),
+            name: "edit".into(),
+            input: json!({"path": "src/lib.rs", "oldString": "let a = 1;", "newString": "let a = 2;"}),
+            output: Some("Edited src/lib.rs: replaced 1 occurrence".into()),
+            is_error: false,
+            done: true,
+        };
+        let mut lines = Vec::new();
+        push_assistant_lines(
+            &mut lines,
+            "",
+            "",
+            std::slice::from_ref(&edit),
+            100,
+            None,
+            true,
+            &Default::default(),
+        );
+        let collapsed = flatten(&lines);
+        assert!(collapsed.contains("src/lib.rs  (-1 +1)"), "{collapsed}");
+        assert!(
+            !collapsed.contains("- let a = 1;"),
+            "collapsed edit leaked diff: {collapsed}"
+        );
+
+        let open = expanded_all(std::slice::from_ref(&edit));
+        let mut lines = Vec::new();
+        push_assistant_lines(
+            &mut lines,
+            "",
+            "",
+            std::slice::from_ref(&edit),
+            100,
+            None,
+            true,
+            &open,
+        );
+        let text = flatten(&lines);
+        assert!(
+            text.contains("- let a = 1;"),
+            "edit diff must be visible when expanded: {text}"
+        );
+        assert!(
+            text.contains("+ let a = 2;"),
+            "edit diff must be visible when expanded: {text}"
+        );
+    }
+
+    /// The header-row index is recorded once per cache rebuild, so hit-testing a
+    /// long transcript never rescans it. This guards the perf fix.
+    #[test]
+    fn header_rows_are_recorded_once_and_looked_up_by_row() {
+        let mut items = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..40 {
+            let tool = ToolView {
+                call_id: format!("call_{index}"),
+                name: "read".into(),
+                input: json!({"path": format!("src/file_{index}.rs")}),
+                output: Some("   1| fn main() {}".into()),
+                is_error: false,
+                done: true,
+            };
+            expected.push((format!("call_{index}"), format!("file_{index}.rs")));
+            items.push(Item::Assistant {
+                text: String::new(),
+                reasoning: String::new(),
+                tools: vec![tool],
+            });
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for item in &items {
+            push_item_lines(&mut lines, item, 100, true, &Default::default());
+        }
+        let rows = collect_header_rows(&items, &lines);
+        assert_eq!(rows.len(), expected.len(), "every header must be indexed");
+        // Rows are strictly increasing and each points at its own header line.
+        let mut previous = 0usize;
+        for ((call_id, first, count), (want_id, name)) in rows.iter().zip(&expected) {
+            assert_eq!(call_id, want_id);
+            assert!(*count >= 1, "header must cover at least its own row");
+            assert!(*first >= previous, "header rows must increase");
+            previous = *first + *count;
+            let text: String = lines[*first].spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                text.contains(name.as_str()),
+                "row {} should be the {name} header, got {text:?}",
+                *first
+            );
+        }
+    }
+
+    /// A long header wraps onto continuation rows instead of ending in `…`, and
+    /// the recorded row count covers every wrapped line.
+    #[test]
+    fn long_tool_headers_wrap_and_keep_one_hitbox() {
+        let long_path = format!("src/{}/lib.rs", "deeply_nested_module/".repeat(6));
+        let tool = ToolView {
+            call_id: "call_long".into(),
+            name: "read".into(),
+            input: json!({"path": long_path}),
+            output: Some("   1| fn main() {}".into()),
+            is_error: false,
+            done: true,
+        };
+        let items = vec![Item::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            tools: vec![tool],
+        }];
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for item in &items {
+            push_item_lines(&mut lines, item, 48, true, &Default::default());
+        }
+        let rows = collect_header_rows(&items, &lines);
+        assert_eq!(rows.len(), 1);
+        let (_, first, count) = rows[0];
+        assert!(count > 1, "a long header must wrap onto continuation rows");
+        let header: String = lines[first].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            !header.contains('…'),
+            "header must wrap, not ellipsize: {header:?}"
+        );
+        // Every wrapped row is part of the same header block.
+        for (offset, line) in lines.iter().skip(first).take(count).enumerate() {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                text.contains("deeply_nested_module") || text.contains("lib.rs"),
+                "wrapped row {} lost the path: {text:?}",
+                first + offset
+            );
+        }
+    }
+
+    /// Collapsed cards must not materialise tool bodies into the cached
+    /// transcript: a long session of big `read`/`shell` outputs has to build a
+    /// small, bounded cache (this is what drove the 218 MiB / full-core report).
+    #[test]
+    fn collapsed_cards_keep_the_cached_transcript_small() {
+        let big_output = "x".repeat(200_000);
+        let mut items = Vec::new();
+        for index in 0..200 {
+            let tool = ToolView {
+                call_id: format!("call_{index}"),
+                name: if index % 2 == 0 {
+                    "read".into()
+                } else {
+                    "shell".into()
+                },
+                input: json!({"path": format!("src/file_{index}.rs"), "command": "cargo test"}),
+                output: Some(big_output.clone()),
+                is_error: false,
+                done: true,
+            };
+            items.push(Item::Assistant {
+                text: String::new(),
+                reasoning: String::new(),
+                tools: vec![tool],
+            });
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for item in &items {
+            push_item_lines(&mut lines, item, 120, true, &Default::default());
+        }
+        // One compact summary row per card, not ~200 KB of body each.
+        assert!(
+            lines.len() <= items.len() * 3,
+            "collapsed transcript exploded to {} rows",
+            lines.len()
+        );
+        let rendered_bytes: usize = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.len())
+            .sum();
+        assert!(
+            rendered_bytes < 200_000,
+            "collapsed cache retained {rendered_bytes} bytes of body text"
+        );
+        // Every card is still indexed for click hit-testing.
+        assert_eq!(collect_header_rows(&items, &lines).len(), items.len());
+    }
+
+    /// Mid-turn steering nudge: a prompt typed while the turn is streaming must
+    /// render INSIDE the live turn at the bottom of the log (its arrival position),
+    /// not above the turn. Regression: the optimistic panel used to be pushed into
+    /// `items` (the static pre-turn snapshot), which put it above the whole
+    /// in-progress turn — off-screen while follow mode pinned the bottom.
+    #[tokio::test]
+    async fn mid_turn_nudge_renders_at_the_end_of_the_live_log() {
+        let server = mock_go_gated().await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let app_paths = Paths {
+            root: temp.path().join("home"),
+            config_dir: temp.path().join("home/config"),
+            data_dir: temp.path().join("home/data"),
+            cache_dir: temp.path().join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        app_paths.ensure_data_dirs().unwrap();
+        let mut store = AuthStore::load(app_paths.auth_file()).unwrap();
+        store
+            .set_api_key("opencode", "tui-test-key", Some(&server.url))
+            .unwrap();
+        let runtime = Arc::new(
+            AgentRuntime::new(
+                &workspace,
+                Config::default(),
+                app_paths,
+                Arc::new(tokio::sync::Mutex::new(store)),
+                build_http_client(),
+            )
+            .unwrap()
+            .with_go_base(&server.url),
+        );
+        let session = runtime.create_session("autopilot", None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let options = TuiOptions {
+            agent: "autopilot".into(),
+            model: None,
+            auto_approve: None,
+        };
+        let mut app = App::new(runtime, session, options, tx, "Cody Reichenbach");
+
+        // Start a turn; its first model call blocks in the gated mock so the turn
+        // stays streaming while we type the nudge, exactly like a real long step.
+        for ch in "Create ui.txt".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        assert!(app.running, "turn should have started");
+        // Drive the UI pump until the first model call is in flight. The gated mock
+        // answers nothing while parked, so the wait polls the counter instead of
+        // awaiting a channel message that will never arrive.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.streaming_permits() == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "first model call never started");
+            while let Ok(event) = rx.try_recv() {
+                app.on_app_event(event).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Type the nudge while the turn is streaming and press Enter.
+        for ch in "also add a README".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        assert!(app.running, "steering must not cancel the turn");
+        assert!(app.live.is_some(), "the live turn must still be active");
+
+        // The nudge renders immediately, at the bottom of the log.
+        let live_view = render_text(&mut app, 100, 30);
+        assert!(
+            live_view.contains("▌ also add a README"),
+            "the nudge panel must be visible while the turn streams:\n{live_view}"
+        );
+        let prompt_row = live_view.find("Create ui.txt").expect("prompt missing");
+        let nudge_row = live_view.find("also add a README").expect("nudge missing");
+        assert!(
+            prompt_row < nudge_row,
+            "the nudge must sit below the prompt:\n{live_view}"
+        );
+        assert!(
+            !live_view.contains("Steered:"),
+            "no system notice line, just the panel:\n{live_view}"
+        );
+
+        // Release the first response: it calls a tool, so step 1 has a boundary
+        // that drains the steer into the persisted transcript.
+        server.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.running {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "TUI turn timed out");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(event)) => app.on_app_event(event).await,
+                other => panic!("unexpected UI channel state: {other:?}"),
+            }
+        }
+
+        // The nudge was persisted in the session in arrival order, after the tool
+        // step and before the final answer.
+        let roles: Vec<(&str, String)> = app
+            .session
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text()))
+            .collect();
+        let nudge_index = roles
+            .iter()
+            .position(|(role, text)| *role == "user" && text == "also add a README")
+            .unwrap_or_else(|| panic!("nudge not persisted: {roles:?}"));
+        assert_eq!(nudge_index, 2, "nudge must follow the tool step: {roles:?}");
+        assert_eq!(
+            roles
+                .iter()
+                .filter(|(_, text)| text == "also add a README")
+                .count(),
+            1,
+            "the nudge must be persisted once: {roles:?}"
+        );
+        assert_eq!(app.session.messages.len(), 4, "{roles:?}");
+
+        // After the turn ends the nudge is still in the transcript, once, in order.
+        let final_view = render_text(&mut app, 110, 34);
+        assert_eq!(
+            final_view.matches("also add a README").count(),
+            1,
+            "the nudge must appear exactly once in the transcript:\n{final_view}"
+        );
+        assert!(
+            final_view.find("Create ui.txt").unwrap() < final_view.find("also add a README").unwrap(),
+            "{final_view}"
+        );
+        let _ = rx.try_recv();
+    }
+
+    /// A nudge that never reached a step boundary is re-queued by the TUI instead
+    /// of leaking into an unrelated turn (or vanishing silently).
+    #[tokio::test]
+    async fn unconsumed_nudge_is_requeued_as_the_next_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.running = true;
+        app.queued.push_back("already waiting".into());
+        let session = app.session.clone();
+        // A finished turn whose final step boundary had already passed.
+        let outcome = ocr_agent::TurnOutcome {
+            assistant_message_id: "msg_final".into(),
+            text: "done".into(),
+            tool_calls: 0,
+            steps: 1,
+            usage: ocr_tokens(),
+            finish_reason: Some("stop".into()),
+            pending_steers: vec!["late nudge".into()],
+        };
+        app.on_app_event(AppEvent::Finished {
+            session: Box::new(session),
+            result: Ok(outcome),
+        })
+        .await;
+        // The late nudge is queued ahead of the older prompt and submitted first.
+        assert_eq!(app.queued.len(), 1, "only the older prompt should remain queued");
+        assert_eq!(app.queued.front().map(String::as_str), Some("already waiting"));
+        // The nudge goes out immediately as the next prompt, ahead of the older one.
+        assert!(
+            app.running,
+            "the late nudge should be submitted as the next turn right away"
+        );
+        assert!(
+            matches!(app.items.last(), Some(Item::User(text)) if text == "late nudge"),
+            "the late nudge must be the prompt being sent first"
+        );
+        // It must not have been persisted into the turn that just ended.
+        assert!(
+            !app.session
+                .messages
+                .iter()
+                .any(|m| m.text().contains("late nudge")),
+            "an unconsumed nudge must not be written into the finished turn"
+        );
+    }
+
+    /// Zero token totals for test-only `TurnOutcome` values.
+    fn ocr_tokens() -> TokenTotals {
+        TokenTotals::default()
+    }
+
+    /// A nudge panel is rendered by the event handler and confirmed by
+    /// `AgentEvent::UserSteered`: the confirmation must not draw a second panel,
+    /// and nudges interleaved with tool/text keep their arrival order.
+    #[tokio::test]
+    async fn nudges_render_once_in_arrival_order_between_tool_and_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.running = true;
+        app.live = Some(LiveAssistant::new());
+
+        // Step output, then the nudge the user typed (optimistically rendered),
+        // then the agent's delivery confirmation for the same text, then a second
+        // nudge sent after some more output.
+        app.on_agent_event(AgentEvent::TextDelta("working on it".into()));
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_a".into(),
+            name: "read".into(),
+            input: json!({"path": "a.rs"}),
+        });
+        app.on_agent_event(AgentEvent::ToolEnd {
+            call_id: "call_a".into(),
+            name: "read".into(),
+            output: "ok".into(),
+            is_error: false,
+        });
+        app.live.as_mut().unwrap().push_user("first nudge");
+        app.on_agent_event(AgentEvent::UserSteered {
+            message_id: "msg_1".into(),
+            text: "first nudge".into(),
+        });
+        app.on_agent_event(AgentEvent::TextDelta("more output".into()));
+        app.live.as_mut().unwrap().push_user("second nudge");
+        app.on_agent_event(AgentEvent::UserSteered {
+            message_id: "msg_2".into(),
+            text: "second nudge".into(),
+        });
+
+        let text = render_text(&mut app, 110, 40);
+        assert_eq!(
+            text.matches("first nudge").count(),
+            1,
+            "a confirmed nudge must render exactly once:\n{text}"
+        );
+        assert_eq!(
+            text.matches("second nudge").count(),
+            1,
+            "a confirmed nudge must render exactly once:\n{text}"
+        );
+        let first = text.find("first nudge").unwrap();
+        let second = text.find("second nudge").unwrap();
+        let working = text.find("working on it").unwrap();
+        let more = text.find("more output").unwrap();
+        assert!(
+            working < first && first < more && more < second,
+            "nudges must keep arrival order between output segments:\n{text}"
+        );
+    }
+
+    /// A `UserSteered` confirmation for text that was NOT echoed locally (a steer
+    /// sent from another surface, or a resumed turn) still adds the panel, once.
+    #[tokio::test]
+    async fn user_steered_event_adds_a_missing_panel_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.running = true;
+        app.live = Some(LiveAssistant::new());
+
+        app.on_agent_event(AgentEvent::UserSteered {
+            message_id: "msg_x".into(),
+            text: "external nudge".into(),
+        });
+        app.on_agent_event(AgentEvent::UserSteered {
+            message_id: "msg_x".into(),
+            text: "external nudge".into(),
+        });
+
+        let text = render_text(&mut app, 110, 30);
+        assert_eq!(
+            text.matches("external nudge").count(),
+            1,
+            "an un-echoed steer must render once, not twice:\n{text}"
         );
     }
 }

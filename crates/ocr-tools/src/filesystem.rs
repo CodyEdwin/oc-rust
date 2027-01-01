@@ -1,8 +1,8 @@
 //! Filesystem, search and todo tools.
 
 use crate::{
-    display_path, optional_str, require_str, resolve_in_workspace, truncate_output, Tool, ToolContext,
-    ToolError, MAX_TOOL_OUTPUT_CHARS,
+    display_path, optional_str, require_str, resolve_for_write, resolve_in_workspace, truncate_output, Tool,
+    ToolContext, ToolError, MAX_TOOL_OUTPUT_CHARS,
 };
 use async_trait::async_trait;
 use globset::{Glob, GlobMatcher};
@@ -156,7 +156,7 @@ impl Tool for WriteTool {
         "write"
     }
     fn description(&self) -> &'static str {
-        "Create or overwrite a file inside the workspace with the given content. Parent directories are created automatically."
+        "Create or overwrite a file with the given content. Parent directories are created automatically. Absolute paths and paths outside the workspace are allowed."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -178,7 +178,7 @@ impl Tool for WriteTool {
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::Invalid("missing required string argument `content`".into()))?;
-        let path = resolve_in_workspace(ctx.workspace, raw)?;
+        let path = resolve_for_write(ctx.workspace, raw)?;
         if path.is_dir() {
             return Err(ToolError::Invalid(format!("`{raw}` is a directory")));
         }
@@ -208,7 +208,7 @@ impl Tool for EditTool {
         "edit"
     }
     fn description(&self) -> &'static str {
-        "Replace exact text in a file inside the workspace. oldString must match exactly; if it occurs more than once set replaceAll=true or provide more surrounding context."
+        "Replace exact text in a file. Absolute paths and paths outside the workspace are allowed. oldString must match exactly; if it occurs more than once set replaceAll=true or provide more surrounding context."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -238,7 +238,7 @@ impl Tool for EditTool {
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::Invalid("missing required string argument `newString`".into()))?;
         let replace_all = args.get("replaceAll").and_then(Value::as_bool).unwrap_or(false);
-        let path = resolve_in_workspace(ctx.workspace, raw)?;
+        let path = resolve_for_write(ctx.workspace, raw)?;
         if path.is_dir() {
             return Err(ToolError::Invalid(format!("`{raw}` is a directory")));
         }

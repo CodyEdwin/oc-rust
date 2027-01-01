@@ -100,6 +100,9 @@ pub enum AgentEvent {
     UserSteered {
         /// Persisted user message id.
         message_id: String,
+        /// Prompt text that was appended, so a surface that echoed it optimistically
+        /// can confirm its own panel instead of rendering a duplicate.
+        text: String,
     },
     /// One model/tool step was persisted.
     StepFinished {
@@ -134,6 +137,10 @@ pub struct TurnOutcome {
     pub usage: TokenTotals,
     /// Finish reason of the final step.
     pub finish_reason: Option<String>,
+    /// Steering prompts queued mid-turn that no step boundary consumed before the
+    /// turn ended. The caller owns them: the TUI re-queues them as the next prompt
+    /// so a nudge is never silently lost or applied to a later turn.
+    pub pending_steers: Vec<String>,
 }
 
 /// Options for one [`AgentRuntime::run_turn`] call.
@@ -170,7 +177,54 @@ pub struct AgentRuntime {
     /// The TUI pushes here while a turn is streaming; the runtime drains it at
     /// the next step boundary and appends the text as a user message so the
     /// model sees it without the turn being cancelled.
-    steering: Arc<Mutex<Vec<String>>>,
+    steering: Arc<std::sync::Mutex<SteeringInbox>>,
+}
+
+/// The mid-turn steering inbox.
+///
+/// `active` marks whether a turn is currently in flight. A nudge that arrives
+/// when no turn is running is refused instead of parked, so it can never be
+/// drained later by an unrelated turn (the caller sends it as a normal prompt).
+#[derive(Default)]
+struct SteeringInbox {
+    /// True between the start and end of [`AgentRuntime::run_turn`].
+    active: bool,
+    /// Prompts waiting for the next step boundary of the active turn.
+    queued: Vec<String>,
+}
+
+/// Clears `active` when a turn ends, including early `?` returns and panics, so
+/// the inbox is never left open for a turn that is no longer running.
+struct SteeringTurn {
+    inbox: Arc<std::sync::Mutex<SteeringInbox>>,
+}
+
+impl SteeringTurn {
+    /// Mark the inbox active and return the guard that clears it again.
+    fn begin(inbox: Arc<std::sync::Mutex<SteeringInbox>>) -> Self {
+        if let Ok(mut guard) = inbox.lock() {
+            guard.active = true;
+            guard.queued.clear();
+        }
+        Self { inbox }
+    }
+
+    /// Close the inbox now, so a nudge typed after the turn finished is refused
+    /// (and therefore sent as a normal prompt by the caller) instead of being
+    /// accepted into an inbox nobody will drain. Idempotent with `Drop`.
+    fn end(&self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.active = false;
+        }
+    }
+}
+
+impl Drop for SteeringTurn {
+    fn drop(&mut self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.active = false;
+        }
+    }
 }
 
 impl AgentRuntime {
@@ -207,7 +261,7 @@ impl AgentRuntime {
             tools,
             agents,
             http,
-            steering: Arc::new(Mutex::new(Vec::new())),
+            steering: Arc::new(std::sync::Mutex::new(SteeringInbox::default())),
         })
     }
 
@@ -257,19 +311,30 @@ impl AgentRuntime {
     ///
     /// The runtime drains the queue at the next model-step boundary and appends the
     /// text as a user message, so the assistant sees it during the same turn instead
-    /// of waiting for the turn to finish. No-op when no turn is running (the caller
-    /// submits normally in that case).
-    pub async fn steer(&self, prompt: &str) {
+    /// of waiting for the turn to finish. Returns `true` when the prompt was
+    /// accepted for steering; `false` means no turn is running, so the caller must
+    /// send it as a normal prompt (a refused nudge is never parked for later).
+    pub fn steer(&self, prompt: &str) -> bool {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
-        self.steering.lock().await.push(trimmed.to_string());
+        let Ok(mut inbox) = self.steering.lock() else {
+            return false;
+        };
+        if !inbox.active {
+            return false;
+        }
+        inbox.queued.push(trimmed.to_string());
+        true
     }
 
     /// Take everything queued for steering and clear the queue.
-    pub async fn take_steering(&self) -> Vec<String> {
-        std::mem::take(&mut *self.steering.lock().await)
+    pub fn take_steering(&self) -> Vec<String> {
+        match self.steering.lock() {
+            Ok(mut inbox) => std::mem::take(&mut inbox.queued),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Shared HTTP client.
@@ -321,8 +386,46 @@ impl AgentRuntime {
 
     /// Execute one user turn: append the prompt, stream model output, run tools
     /// and persist each step. Progress is emitted on `events`.
+    ///
+    /// Wraps [`Self::run_turn_inner`] so steering prompts that arrived after the
+    /// final step boundary are always drained: they are returned in
+    /// [`TurnOutcome::pending_steers`] instead of sitting in the inbox and being
+    /// applied to whatever turn runs next.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
+        &self,
+        session: &mut Session,
+        prompt: &str,
+        options: RunOptions,
+        approver: Arc<dyn Approver>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<TurnOutcome, AgentError> {
+        // Mark the inbox active for this turn only; the guard clears `active` on
+        // exit (including `?` returns and panics), so a nudge sent right as the
+        // turn finishes is refused instead of being parked for the next turn.
+        let turn = SteeringTurn::begin(self.steering.clone());
+        let mut result = self
+            .run_turn_inner(session, prompt, options, approver, events)
+            .await;
+        // Close the inbox *before* draining: a nudge that arrives between these two
+        // lines is then refused (and sent as a normal prompt by the caller) instead
+        // of being accepted into an inbox nobody drains.
+        turn.end();
+        // Never leave a steer behind: an unconsumed nudge would otherwise be drained
+        // by the first step boundary of the *next* turn. On success they travel back
+        // in `TurnOutcome::pending_steers`. On failure they stay in the inbox so the
+        // caller can recover them with `take_steering` (a nudge must not vanish just
+        // because the turn errored), and the next turn's `SteeringTurn::begin` clears
+        // anything left over, so they still cannot leak forward.
+        if let Ok(outcome) = result.as_mut() {
+            outcome.pending_steers = self.take_steering();
+        }
+        result
+    }
+
+    /// Body of one turn; see [`Self::run_turn`] for the public entry point.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_inner(
         &self,
         session: &mut Session,
         prompt: &str,
@@ -379,11 +482,12 @@ impl AgentRuntime {
             // Drain any steering prompts submitted while the previous step was streaming.
             // They become user messages in the same turn, so the model sees them at this
             // step boundary exactly like OpenCode's `delivery: "steer"` inbox.
-            for steer in self.take_steering().await {
+            for steer in self.take_steering() {
                 let message = Message::user(steer);
                 let message_id = message.id.clone();
+                let text = message.text();
                 self.session_store.append_message(session, message)?;
-                let _ = events.send(AgentEvent::UserSteered { message_id });
+                let _ = events.send(AgentEvent::UserSteered { message_id, text });
             }
             // Rebuild the digest every step so lifecycle/memory tool calls are reflected immediately.
             let digest = {
@@ -536,6 +640,8 @@ impl AgentRuntime {
                     steps: step + 1,
                     usage: turn_usage,
                     finish_reason,
+                    // Filled by `run_turn` from whatever is still in the inbox.
+                    pending_steers: Vec::new(),
                 });
             }
 
@@ -726,6 +832,8 @@ impl AgentRuntime {
             steps: max_steps + 1,
             usage: turn_usage,
             finish_reason: finish_reason.or_else(|| Some("step_limit_wrapup".into())),
+            // Filled by `run_turn` from whatever is still in the inbox.
+            pending_steers: Vec::new(),
         })
     }
 }

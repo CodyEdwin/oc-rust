@@ -92,7 +92,10 @@ pub async fn execute(args: RunArgs, setup: Setup) -> Result<()> {
         let result = runtime
             .run_turn(&mut session, &prompt, options, approver, tx)
             .await;
-        (session, result)
+        // On a failed turn the runtime leaves unconsumed nudges in the inbox, so
+        // collect them here: they must be reported, never silently dropped.
+        let unsent = runtime.take_steering();
+        (session, result, unsent)
     });
 
     let mut streamed_any = false;
@@ -147,7 +150,15 @@ pub async fn execute(args: RunArgs, setup: Setup) -> Result<()> {
                 }
             }
             AgentEvent::StepFinished { .. } | AgentEvent::Usage(_) => {}
-            AgentEvent::UserSteered { .. } => {}
+            // A steered prompt was appended mid-turn. The CLI prints nothing for
+            // normal prompts, so echo the nudge once to show it reached the model.
+            AgentEvent::UserSteered { text, .. } => {
+                if in_thinking {
+                    eprintln!();
+                    in_thinking = false;
+                }
+                eprintln!("[steered] {}", text.trim());
+            }
             AgentEvent::TurnFinished { .. } => {}
             AgentEvent::Error(_) => {}
         }
@@ -155,11 +166,27 @@ pub async fn execute(args: RunArgs, setup: Setup) -> Result<()> {
     if in_thinking {
         eprintln!();
     }
-    let (session, result) = worker.await.context("agent task panicked")?;
+    let (session, result, unsent) = worker.await.context("agent task panicked")?;
     if streamed_any {
         println!();
     }
-    let outcome = result.map_err(|e| anyhow!(e.to_string()))?;
+    // A nudge that arrived after the last step boundary (or a turn that failed
+    // before reading it) could not reach the model. It is handed back rather than
+    // parked for the next turn, so say so instead of letting it vanish.
+    let outcome = match result {
+        Ok(outcome) => {
+            for steer in &outcome.pending_steers {
+                eprintln!("[not sent] {steer} (turn ended before the next step; re-send it)");
+            }
+            outcome
+        }
+        Err(error) => {
+            for steer in &unsent {
+                eprintln!("[not sent] {steer} (the turn failed before the model read it)");
+            }
+            return Err(anyhow::anyhow!(error.to_string()));
+        }
+    };
     if !args.quiet {
         eprintln!(
             "session: {} · {} step(s) · {} tool call(s) · {} tokens",

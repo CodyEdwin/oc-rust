@@ -704,6 +704,22 @@ async fn missing_go_login_surfaces_actionable_error_before_any_model_call() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
+/// Approver that queues a steering nudge the moment the turn asks for a tool,
+/// which is a deterministic "user typed while the turn was streaming" moment.
+struct SteeringApprover {
+    runtime: Arc<AgentRuntime>,
+    nudge: String,
+    accepted: StdMutex<Option<bool>>,
+}
+
+#[async_trait::async_trait]
+impl Approver for SteeringApprover {
+    async fn approve(&self, _request: &PermissionRequest) -> PermissionDecision {
+        *self.accepted.lock().unwrap() = Some(self.runtime.steer(&self.nudge));
+        PermissionDecision::Allow
+    }
+}
+
 /// Mid-turn steering: a prompt submitted while a turn is streaming must reach the
 /// model at the next step boundary inside the same turn, not cancel or wait for it.
 #[tokio::test]
@@ -718,8 +734,14 @@ async fn mid_turn_steering_appends_user_message_at_step_boundary() {
             ("POST", "/openai/v1/chat/completions") => {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    // First step: call a tool so a step boundary exists.
-                    sse(&[&tool_call_chunk("call_1", "list", r#"{"path":"."}"#)])
+                    // Step 0 asks for a permission-gated shell call, so the approver
+                    // hands the nudge to the runtime at a deterministic moment while
+                    // the turn is genuinely running (no sleep-based race).
+                    sse(&[&tool_call_chunk(
+                        "call_steer_1",
+                        "shell",
+                        r#"{"command":"echo hi"}"#,
+                    )])
                 } else {
                     // Later steps see the steered user message and finish.
                     sse(&[&text_chunk("Steered content received.")])
@@ -730,29 +752,39 @@ async fn mid_turn_steering_appends_user_message_at_step_boundary() {
     }))
     .await;
 
-    let (temp, rt) = runtime(&server, "general").await;
-    let mut session = rt.create_session("", None).unwrap();
+    let (temp, rt) = runtime(&server, "build").await;
+    let rt = Arc::new(rt);
+    let mut session = rt.create_session("build", None).unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
 
-    // Queue a steering prompt before the first step boundary (the mock runs step 0,
-    // which executes a tool, then step 1 drains the steering queue into the transcript).
-    rt.steer("please also check the parser").await;
+    // The build agent asks permission before running the tool; the approver queues
+    // the nudge right then, which is exactly "the user typed while the turn streamed".
+    let approver = Arc::new(SteeringApprover {
+        runtime: rt.clone(),
+        nudge: "please also check the parser".into(),
+        accepted: StdMutex::new(None),
+    });
 
     let outcome = rt
         .run_turn(
             &mut session,
             "initial request",
             RunOptions {
-                agent: "general".into(),
+                agent: "build".into(),
                 max_steps: Some(4),
                 ..Default::default()
             },
-            Arc::new(AutoApprover),
+            approver.clone(),
             tx,
         )
         .await
         .unwrap();
     let _events = drain(rx).await;
+    assert_eq!(
+        *approver.accepted.lock().unwrap(),
+        Some(true),
+        "a steer queued while the turn was streaming must be accepted"
+    );
 
     // The steering prompt became a real user message persisted in the same session.
     let loaded = rt.load_session(&session.meta.id).unwrap();
@@ -772,6 +804,11 @@ async fn mid_turn_steering_appends_user_message_at_step_boundary() {
         outcome.text.contains("Steered content received"),
         "the same turn must continue after steering: {}",
         outcome.text
+    );
+    assert!(
+        outcome.pending_steers.is_empty(),
+        "a consumed steer must not be reported as pending: {:?}",
+        outcome.pending_steers
     );
 
     // The follow-up model call must include the steered message in its transcript.
@@ -793,5 +830,109 @@ async fn mid_turn_steering_appends_user_message_at_step_boundary() {
                 .unwrap_or(false)
     });
     assert!(seen, "steered message must be in the next model call: {last}");
+    drop(temp);
+}
+
+/// A nudge typed during the turn's LAST step has no step boundary left to consume
+/// it. It must be handed back to the caller (not parked in the runtime inbox) so it
+/// neither leaks into the next turn nor silently disappears.
+#[tokio::test]
+async fn unconsumed_steer_is_returned_instead_of_leaking_into_the_next_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_calls.clone();
+    let (server, captured) = mock_go(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => models_response(),
+            ("POST", "/openai/v1/chat/completions") => {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Only step: a permission-gated shell call, so the approver can
+                    // queue a nudge while the turn is definitely running.
+                    sse(&[&tool_call_chunk(
+                        "call_bash_1",
+                        "shell",
+                        r#"{"command":"echo hi"}"#,
+                    )])
+                } else {
+                    sse(&[&text_chunk("All done.")])
+                }
+            }
+            _ => (404, "application/json".into(), "{}".into()),
+        }
+    }))
+    .await;
+
+    let (temp, rt) = runtime(&server, "build").await;
+    let rt = Arc::new(rt);
+    let mut session = rt.create_session("build", None).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let approver = Arc::new(SteeringApprover {
+        runtime: rt.clone(),
+        nudge: "also write the README".into(),
+        accepted: StdMutex::new(None),
+    });
+    // `max_steps: 1` ends the turn right after step 0, so the nudge queued during
+    // that step is never drained at a step boundary.
+    let outcome = rt
+        .run_turn(
+            &mut session,
+            "run a command",
+            RunOptions {
+                agent: "build".into(),
+                max_steps: Some(1),
+                ..Default::default()
+            },
+            approver.clone(),
+            tx,
+        )
+        .await
+        .unwrap();
+    let _events = drain(rx).await;
+    assert_eq!(
+        *approver.accepted.lock().unwrap(),
+        Some(true),
+        "the runtime must accept a nudge while a turn is active"
+    );
+    assert_eq!(
+        outcome.pending_steers,
+        vec!["also write the README".to_string()],
+        "an unconsumed nudge must be handed back to the caller"
+    );
+
+    // The next turn must NOT pick the nudge up: it belongs to whoever queued it.
+    let (tx2, rx2) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &mut session,
+        "next request",
+        RunOptions {
+            agent: "build".into(),
+            max_steps: Some(2),
+            ..Default::default()
+        },
+        Arc::new(AutoApprover),
+        tx2,
+    )
+    .await
+    .unwrap();
+    let _events = drain(rx2).await;
+    let requests: Vec<Request> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/openai/v1/chat/completions")
+        .cloned()
+        .collect();
+    let next_turn = &requests[requests.len() - 1].body;
+    assert!(
+        !next_turn.to_string().contains("also write the README"),
+        "an unconsumed nudge must not leak into the next turn: {next_turn}"
+    );
+    // And a steer with no turn running is refused rather than parked.
+    assert!(
+        !rt.steer("stray nudge"),
+        "steering outside a running turn must be refused"
+    );
     drop(temp);
 }
