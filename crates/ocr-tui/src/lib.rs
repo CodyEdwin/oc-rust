@@ -738,19 +738,42 @@ fn find_header_row(lines: &[Line<'static>], from: usize, needle: &str) -> Option
     (from.min(lines.len())..lines.len()).find(|&index| line_starts_with(&lines[index], needle))
 }
 
+/// Characters that can precede a tool header's icon and name and carry no
+/// identity of their own: the disclosure arrow, the spinner frames a running
+/// card animates through, and spaces.
+///
+/// Cody Reichenbach (2027-01-01): a shell card that was still animating could
+/// not be clicked open. The header renders as `▸ ⠹ ▶ shell cargo test …`
+/// while the call is in flight, and the click hit-test only stripped `▸`/`▾`
+/// before comparing against `▶ shell`, so the spinner frame made the match fail
+/// — the hitbox existed only *after* the command had finished, which is exactly
+/// when the user no longer needs to expand it.
+const HEADER_LEAD: [char; 13] = ['▸', '▾', ' ', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 /// True when a line begins with the given prefix (ignoring styling).
 ///
-/// Tool headers start with a disclosure arrow (`▸` collapsed, `▾` expanded),
-/// so the arrow is skipped when comparing.
+/// Tool headers start with a disclosure arrow (`▸` collapsed, `▾` expanded) and,
+/// while the call is running, a spinner frame, so both are skipped when
+/// comparing.
 fn line_starts_with(line: &Line<'static>, needle: &str) -> bool {
+    // Count characters, not bytes: the arrow, every spinner frame and the tool
+    // icons are multi-byte, so a byte budget would stop mid-glyph.
+    let want = needle.chars().count() + 4;
     let mut seen = String::new();
+    let mut taken = 0usize;
     for span in &line.spans {
-        seen.push_str(span.content.as_ref());
-        if seen.len() >= needle.len() + 2 {
+        for ch in span.content.chars() {
+            seen.push(ch);
+            taken += 1;
+            if taken >= want {
+                break;
+            }
+        }
+        if taken >= want {
             break;
         }
     }
-    let seen = seen.trim_start_matches(['▸', '▾', ' ']);
+    let seen = seen.trim_start_matches(HEADER_LEAD);
     seen.starts_with(needle)
 }
 
@@ -7460,6 +7483,97 @@ mod tests {
         assert!(
             done_collapsed.contains("▸ ▶ shell"),
             "finished collapsed shell must drop the spinner: {done_collapsed}"
+        );
+    }
+
+    /// Cody Reichenbach (2027-01-01): "theres a bug with the animation for the
+    /// shell tool it doesent let you click to expand it".
+    ///
+    /// A running card renders its header as `▸ ⠹ ▶ shell command…` — disclosure
+    /// arrow, then the animated spinner frame, then the tool icon. The click
+    /// hit-test compared the row against `▶ shell` after stripping only the arrow,
+    /// so the spinner frame broke the match and the card had *no hitbox at all*
+    /// while it was working. Clicking it did nothing; it only became clickable
+    /// once the command had finished, which is exactly when expanding it matters
+    /// least. This test clicks a live, animating shell card for every spinner
+    /// frame and asserts the click expands it.
+    #[tokio::test]
+    async fn a_running_shell_card_can_be_clicked_open_while_it_animates() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        app.live = Some(LiveAssistant::new());
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_shell_anim".into(),
+            name: "shell".into(),
+            input: json!({"command": "cargo test --workspace"}),
+        });
+
+        // Every spinner frame must still yield a hitbox for the running card.
+        for frame in 0..SPINNER.len() {
+            app.spinner = frame;
+            render_text(&mut app, 110, 24);
+            assert!(
+                app.tool_hits
+                    .iter()
+                    .any(|(call_id, _)| call_id == "call_shell_anim"),
+                "a running shell card needs a click hitbox at spinner frame {frame}"
+            );
+        }
+
+        // Click it while it is still animating: the card opens and shows the
+        // command, the running line and the exit badge that arrives later.
+        app.spinner = 3;
+        let collapsed = render_text(&mut app, 110, 24);
+        assert!(
+            collapsed.contains(&format!("▸ {} ▶ shell", SPINNER[3])),
+            "the running header carries the spinner: {collapsed}"
+        );
+        let hit = app
+            .tool_hits
+            .iter()
+            .find(|(call_id, _)| call_id == "call_shell_anim")
+            .cloned()
+            .expect("running shell card hitbox");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.1.x + 3,
+            row: hit.1.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let expanded = render_text(&mut app, 110, 24);
+        assert!(
+            expanded.contains(&format!("▾ {} ▶ shell", SPINNER[3])),
+            "clicking the animating header must expand it: {expanded}"
+        );
+        assert!(
+            expanded.contains("$ cargo test --workspace"),
+            "the expanded card shows its command: {expanded}"
+        );
+        assert!(
+            expanded.contains(&format!("{} running…", SPINNER[3])),
+            "the expanded card still shows the running line: {expanded}"
+        );
+
+        // And clicking the animating header again collapses it again.
+        let hit = app
+            .tool_hits
+            .iter()
+            .find(|(call_id, _)| call_id == "call_shell_anim")
+            .cloned()
+            .expect("expanded running shell card hitbox");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.1.x + 3,
+            row: hit.1.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let recollapsed = render_text(&mut app, 110, 24);
+        assert!(
+            recollapsed.contains(&format!("▸ {} ▶ shell", SPINNER[3]))
+                && !recollapsed.contains("$ cargo test --workspace"),
+            "second click must collapse a still-running card: {recollapsed}"
         );
     }
 
