@@ -413,9 +413,16 @@ pub struct LifecycleRequest {
 }
 
 /// Lifecycle storage rooted at `<workspace>/.ocr/lifecycle`.
+///
+/// Earlier builds wrote the same layout under `.opencode/lifecycle`; that
+/// directory is kept as a legacy read path so old runs stay visible to
+/// `lifecycle status` at startup (Cody Reichenbach's report, 2027-01-01,
+/// ~/ocr_issues.md).
 #[derive(Clone, Debug)]
 pub struct Lifecycle {
     root: PathBuf,
+    /// Legacy root read in addition to `root` when the live one has no run.
+    legacy_root: PathBuf,
 }
 
 impl Lifecycle {
@@ -423,6 +430,7 @@ impl Lifecycle {
     pub fn new(workspace: &Path) -> Self {
         Self {
             root: workspace.join(".ocr/lifecycle"),
+            legacy_root: workspace.join(".opencode/lifecycle"),
         }
     }
 
@@ -447,21 +455,41 @@ impl Lifecycle {
     }
 
     /// Load the current run, if one exists.
+    ///
+    /// The live root (`.ocr/lifecycle`) wins; when it has no `current` pointer
+    /// the legacy `.opencode/lifecycle` root is consulted so runs written by an
+    /// earlier build stay visible instead of "No lifecycle run in this workspace".
     pub fn current(&self) -> Result<Option<RunState>, LifecycleError> {
-        let current = match fs::read_to_string(self.current_file()) {
+        for root in self.roots() {
+            if let Some(state) = Self::current_in(root)? {
+                return Ok(Some(state));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Roots searched for runs: the live one first, then the legacy one.
+    fn roots(&self) -> Vec<&PathBuf> {
+        vec![&self.root, &self.legacy_root]
+    }
+
+    /// Load `current` from one lifecycle root.
+    fn current_in(root: &Path) -> Result<Option<RunState>, LifecycleError> {
+        let pointer = root.join("current");
+        let current = match fs::read_to_string(&pointer) {
             Ok(text) => text.trim().to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
                 return Err(LifecycleError::Storage {
-                    path: self.current_file(),
+                    path: pointer,
                     source,
-                });
+                })
             }
         };
         if current.is_empty() {
             return Ok(None);
         }
-        let path = self.state_file(&current);
+        let path = root.join("runs").join(&current).join("state.json");
         let text = fs::read_to_string(&path).map_err(|source| LifecycleError::Storage {
             path: path.clone(),
             source,
@@ -470,6 +498,33 @@ impl Lifecycle {
             LifecycleError::Invalid(format!("invalid lifecycle state {}: {e}", path.display()))
         })?;
         Ok(Some(state))
+    }
+
+    /// Every finished or in-flight run found in either root, newest first.
+    ///
+    /// Used by `status` when there is no `current` pointer (a run that finished
+    /// in a legacy directory, or runs kept after the pointer was cleared) so old
+    /// work is reported instead of an empty workspace.
+    pub fn runs(&self) -> Vec<RunState> {
+        let mut found: Vec<RunState> = Vec::new();
+        for root in self.roots() {
+            let runs_dir = root.join("runs");
+            let Ok(entries) = fs::read_dir(&runs_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path().join("state.json");
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if let Ok(state) = serde_json::from_str::<RunState>(&text) {
+                        if !found.iter().any(|existing| existing.id == state.id) {
+                            found.push(state);
+                        }
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        found
     }
 
     /// Persist a run as current using atomic writes.
@@ -488,15 +543,42 @@ impl Lifecycle {
         Ok(())
     }
 
+    /// Status text when no run is current.
+    ///
+    /// Runs left in `.opencode/lifecycle/runs` (or a runs dir whose `current`
+    /// pointer is gone) are listed instead of claiming the workspace has no
+    /// lifecycle history, so finished work stays discoverable at startup.
+    fn status_without_current(&self) -> String {
+        let runs = self.runs();
+        if runs.is_empty() {
+            return "No lifecycle run in this workspace. Call lifecycle with action=start and a goal."
+                .to_string();
+        }
+        let mut out = format!(
+            "No current lifecycle run; {} finished run(s) found:\n",
+            runs.len()
+        );
+        for state in runs.iter().take(8) {
+            out.push_str(&format!(
+                "- {} — {} | phase={} status={} target={}\n",
+                state.id,
+                state.title,
+                state.phase.as_str(),
+                state.status,
+                state.target
+            ));
+        }
+        out.push_str("Call lifecycle with action=start and a goal to begin a new run.");
+        out
+    }
+
     /// Apply one action, returning a human-readable result.
     pub fn apply(&self, req: LifecycleRequest) -> Result<String, LifecycleError> {
         let action = req.action.trim().to_lowercase();
         match action.as_str() {
             "status" => match self.current()? {
                 Some(state) => Ok(state.render()),
-                None => Ok(
-                    "No lifecycle run in this workspace. Call lifecycle with action=start and a goal.".into(),
-                ),
+                None => Ok(self.status_without_current()),
             },
             "start" => self.start(req),
             _ => {
@@ -1457,6 +1539,67 @@ mod tests {
             lc2.apply(req("advance")).is_err(),
             "the newest record failing must still block Verify"
         );
+    }
+
+    /// Runs written by an older build live under `.opencode/lifecycle`; `status`
+    /// must see them instead of claiming the workspace has no lifecycle run
+    /// (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 4).
+    #[test]
+    fn status_sees_legacy_opencode_lifecycle_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        // A finished run written straight into the legacy directory, the way the
+        // old build laid it out (runs/<id>/state.json, no `current` pointer).
+        let run_dir = workspace.join(".opencode/lifecycle/runs/lc-legacy-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let state = serde_json::json!({
+            "id": "lc-legacy-1",
+            "title": "Legacy run",
+            "goal": "Finish the old work",
+            "target": "released",
+            "autonomy": "autopilot",
+            "status": "done",
+            "phase": "done",
+            "created_at": 1_700_000_000,
+            "updated_at": 1_700_000_100,
+            "criteria": [],
+            "tasks": [],
+            "evidence": [],
+            "decisions": [],
+            "findings": [],
+        });
+        std::fs::write(
+            run_dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let lc = Lifecycle::new(workspace);
+        let status = lc.apply(req("status")).unwrap();
+        assert!(
+            status.contains("lc-legacy-1"),
+            "status must list the legacy run: {status}"
+        );
+        assert!(
+            status.contains("Legacy run"),
+            "status must show the legacy run's title: {status}"
+        );
+        assert!(
+            !status.contains("No lifecycle run in this workspace"),
+            "the legacy run must be visible instead of an empty workspace: {status}"
+        );
+        // The runs list is shared with the memory digest, so it is part of the API.
+        let runs = lc.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "lc-legacy-1");
+
+        // A live run still wins over the legacy directory.
+        let mut start = req("start");
+        start.goal = Some("New work".into());
+        lc.apply(start).unwrap();
+        let status = lc.apply(req("status")).unwrap();
+        assert!(status.contains("Lifecycle run lc-"), "{status}");
+        assert!(status.contains("New work"), "{status}");
     }
 
     #[test]
