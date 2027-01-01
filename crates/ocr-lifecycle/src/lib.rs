@@ -423,6 +423,8 @@ pub struct Lifecycle {
     root: PathBuf,
     /// Legacy root read in addition to `root` when the live one has no run.
     legacy_root: PathBuf,
+    /// Workspace the state belongs to; used to keep `.ocr/` out of git.
+    workspace: PathBuf,
 }
 
 impl Lifecycle {
@@ -431,6 +433,7 @@ impl Lifecycle {
         Self {
             root: workspace.join(".ocr/lifecycle"),
             legacy_root: workspace.join(".opencode/lifecycle"),
+            workspace: workspace.to_path_buf(),
         }
     }
 
@@ -535,12 +538,47 @@ impl Lifecycle {
             path: dir.clone(),
             source,
         })?;
+        // `.ocr/` is per-workspace agent state, not source. Make sure a git repo
+        // does not sweep it into a commit with `git add -A`
+        // (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 6).
+        self.ensure_gitignored();
         let state_path = self.state_file(&state.id);
         let json = serde_json::to_vec_pretty(state)
             .map_err(|e| LifecycleError::Invalid(format!("serialize lifecycle state: {e}")))?;
         write_atomic(&state_path, &json)?;
         write_atomic(&self.current_file(), format!("{}\n", state.id).as_bytes())?;
         Ok(())
+    }
+
+    /// Add `/.ocr/` to the workspace `.gitignore` when the workspace is a git repo.
+    ///
+    /// Best effort and idempotent: a non-repo workspace, an unwritable `.gitignore`
+    /// or an existing rule never fails the lifecycle write. Skips when a rule for
+    /// `.ocr` already exists in any common spelling, so repeated runs do not append
+    /// duplicates.
+    fn ensure_gitignored(&self) {
+        let git_dir = self.workspace.join(".git");
+        if !git_dir.exists() {
+            return;
+        }
+        let ignore_path = self.workspace.join(".gitignore");
+        let existing = fs::read_to_string(&ignore_path).unwrap_or_default();
+        let already = existing.lines().any(|line| {
+            let line = line.trim().trim_end_matches('/');
+            line == ".ocr" || line == "/.ocr" || line == ".ocr/"
+        });
+        if already {
+            return;
+        }
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if !updated.is_empty() {
+            updated.push('\n');
+        }
+        updated.push_str("# Local ocr agent state (not source)\n.ocr/\n");
+        let _ = fs::write(&ignore_path, updated);
     }
 
     /// Status text when no run is current.
@@ -1621,5 +1659,46 @@ mod tests {
         let mut unknown = req("frobnicate");
         unknown.reason = None;
         assert!(lc.apply(unknown).is_err());
+    }
+
+    /// `.ocr/` is per-workspace agent state, not source. Starting a run in a git
+    /// repo must make sure `git add -A` cannot sweep it into a commit
+    /// (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md item 6).
+    #[test]
+    fn starting_a_run_gitignores_ocr_state_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        // A workspace that is a git repo but has no ignore rule yet.
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".gitignore"), "/target/\n").unwrap();
+        let lc = Lifecycle::new(workspace);
+        let mut start = req("start");
+        start.goal = Some("Keep state out of git".into());
+        lc.apply(start).unwrap();
+        let ignore = std::fs::read_to_string(workspace.join(".gitignore")).unwrap();
+        assert!(ignore.contains(".ocr/"), "rule must be added: {ignore:?}");
+        assert!(ignore.contains("/target/"), "existing rules are kept: {ignore:?}");
+
+        // A second write must not append a duplicate rule.
+        let mut t = req("task");
+        t.title = Some("do a thing".into());
+        lc.apply(t).unwrap();
+        let ignore = std::fs::read_to_string(workspace.join(".gitignore")).unwrap();
+        assert_eq!(
+            ignore.matches(".ocr/").count(),
+            1,
+            "the rule must be added exactly once: {ignore:?}"
+        );
+
+        // A non-repo workspace is left alone.
+        let plain = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new(plain.path());
+        let mut start = req("start");
+        start.goal = Some("No git here".into());
+        lc.apply(start).unwrap();
+        assert!(
+            !plain.path().join(".gitignore").exists(),
+            "no .gitignore is created outside a git repo"
+        );
     }
 }
