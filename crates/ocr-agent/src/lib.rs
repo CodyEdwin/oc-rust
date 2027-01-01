@@ -247,7 +247,16 @@ impl AgentRuntime {
             source,
         })?;
         let config = Arc::new(config);
-        let memory = Arc::new(Mutex::new(MemoryStore::open(&workspace, &paths)?));
+        let mut store = MemoryStore::open(&workspace, &paths)?;
+        // Sync lifecycle artifacts (`.ocr/lifecycle`, `.opencode/lifecycle`) into the
+        // memory database before the first model call. The injected <ocr-memory> digest
+        // reads lifecycle state straight from disk, so without this the digest could
+        // list memories while `memory status`/`list` reported 0 until someone called
+        // `memory(action=sync_lifecycle)` by hand (Cody Reichenbach's report,
+        // 2027-01-01, ~/ocr_issues.md item 3). Best effort: a broken lifecycle dir
+        // must never stop the runtime from opening.
+        let _ = store.sync_lifecycle();
+        let memory = Arc::new(Mutex::new(store));
         let provider = ProviderClient::new(http.clone(), auth, config.clone(), paths.clone());
         let session_store = SessionStore::new(&paths);
         let tools = ToolRegistry::builtin(memory.clone(), &paths);

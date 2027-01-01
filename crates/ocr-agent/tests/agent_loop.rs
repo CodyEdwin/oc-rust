@@ -1327,3 +1327,92 @@ async fn looping_read_only_shell_chain_is_suppressed_and_answer_arrives() {
     );
     drop(temp);
 }
+
+/// The injected `<ocr-memory>` digest and the `memory` tool must read the same
+/// store at session start: lifecycle artifacts on disk are synced into the memory
+/// database when the runtime opens, so `memory status`/`list` never report an empty
+/// project while the digest already lists memories (Cody Reichenbach's report,
+/// 2027-01-01, ~/ocr_issues.md item 3).
+#[tokio::test]
+async fn runtime_syncs_lifecycle_memories_so_tool_and_digest_agree_at_startup() {
+    let (server, _captured) = mock_go(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => models_response(),
+        _ => (404, "application/json".into(), "{}".into()),
+    }))
+    .await;
+    let (temp, rt) = runtime(&server, "autopilot").await;
+    let workspace = rt.workspace().to_path_buf();
+    // A lifecycle run on disk, exactly the layout `ocr` writes today.
+    let run_dir = workspace.join(".ocr/lifecycle/runs/lc-20270101000000-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(
+        run_dir.join("state.json"),
+        json!({
+            "id": "lc-20270101000000-1",
+            "title": "Startup sync run",
+            "goal": "Make the memory tool agree with the injected digest",
+            "target": "released",
+            "autonomy": "autopilot",
+            "status": "active",
+            "phase": "build",
+            "created_at": 1_700_000_000u64,
+            "updated_at": 1_700_000_100u64,
+            "criteria": [],
+            "tasks": [{"id": "t1", "title": "do it", "status": "todo"}],
+            "evidence": [],
+            "decisions": [],
+            "findings": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The `current` pointer a live workspace always has, so the digest's lifecycle
+    // block resolves the run too (a stale legacy dir alone has no pointer).
+    std::fs::write(workspace.join(".ocr/lifecycle/current"), "lc-20270101000000-1\n").unwrap();
+    drop(rt);
+
+    // Opening a runtime in that workspace must sync the run into the memory DB
+    // without anyone calling `memory action=sync_lifecycle` by hand.
+    let reopened = AgentRuntime::new(
+        &workspace,
+        Config::default(),
+        ocr_config::Paths {
+            root: temp.path().join("home"),
+            config_dir: temp.path().join("home/config"),
+            data_dir: temp.path().join("home/data"),
+            cache_dir: temp.path().join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        },
+        Arc::new(Mutex::new(
+            AuthStore::load(temp.path().join("home/data/auth.json")).unwrap(),
+        )),
+        build_http_client(),
+    )
+    .unwrap();
+    let memory_arc = reopened.memory();
+    let mut memory = memory_arc.lock().await;
+    let status = memory.status().unwrap();
+    assert!(
+        status.total > 0,
+        "the lifecycle run must be synced into the store at startup: {status:?}"
+    );
+    let digest = memory
+        .digest(ocr_memory::DEFAULT_DIGEST_CHARS, Some("ses_startup"))
+        .unwrap();
+    let listed = memory
+        .search(&ocr_memory::SearchInput {
+            query: Some("Startup sync run".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the memory tool must see what the digest shows: {digest}"
+    );
+    assert!(
+        digest.contains("Startup sync run") || digest.contains("lc-20270101000000-1"),
+        "the digest must carry the synced run: {digest}"
+    );
+    drop(temp);
+}
