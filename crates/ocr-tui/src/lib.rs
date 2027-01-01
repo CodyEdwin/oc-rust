@@ -73,6 +73,13 @@ const BOX_GUTTER: u16 = 2;
 /// overlapping on one block.
 const WORKING_BLOCKS: usize = 6;
 const MAX_NOTICES: usize = 12;
+/// How often the TUI re-reads the workspace lifecycle state for the side panel.
+///
+/// The panel must track a live run (Cody Reichenbach: the panel shows the run's
+/// tasks and updates as `lifecycle` tool calls change them) without turning the
+/// redraw path into a filesystem reader: one read per second is invisible next
+/// to the run's own cadence and costs nothing per frame.
+const LIFECYCLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // Palette colors come from the active bundled theme (`theme.rs`); the default is
 // OpenCode's near-black canvas with a blue accent, teal additions and red removals.
@@ -130,6 +137,11 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
     // 80 ms matches OpenCode spinner frames and keeps the working dot wave smooth.
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The hover marquee advances one column every 200 ms: slow enough to read,
+    // and far cheaper than redrawing the panel per frame (the step is a no-op
+    // unless a clipped row is actually hovered).
+    let mut marquee_tick = tokio::time::interval(Duration::from_millis(200));
+    marquee_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Coalesce bursts of streaming token events into at most ~60 redraws per second. Drawing on
     // every SSE delta made long chats feel sluggish compared with OpenCode's batched renderer.
@@ -184,7 +196,19 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                 dirty = false;
                 next_draw = tokio::time::Instant::now() + Duration::from_millis(16);
             }
+            _ = marquee_tick.tick() => {
+                // The horizontal marquee: advances only the hovered clipped row,
+                // one column per 200 ms tick. A no-op when nothing is hovered so
+                // an idle TUI keeps drawing nothing at all.
+                if app.step_marquee() {
+                    dirty = true;
+                }
+            }
             _ = ticker.tick() => {
+                // Track the workspace lifecycle run on a bounded cadence: the
+                // panel must follow `lifecycle` tool calls without reading a
+                // file per frame. A no-op unless the snapshot actually changed.
+                app.poll_lifecycle();
                 if app.running {
                     app.spinner = (app.spinner + 1) % SPINNER.len();
                     dirty = true;
@@ -837,6 +861,22 @@ struct App {
     usage_meters: Vec<sidebar::UsageMeter>,
     /// Inner rect of the side panel in the last frame, for click hit-testing.
     panel_area: Option<Rect>,
+    /// Panel row the mouse is currently hovering, and the marquee offset into it.
+    ///
+    /// The marquee is the only part of the panel that changes without a rebuild:
+    /// while the pointer sits on a clipped row this advances one column per
+    /// tick, and `render_panel_rows` swaps just that one row for the windowed
+    /// text. Everything else stays on the cached rows.
+    panel_hover: Option<(usize, usize)>,
+    /// Last time the workspace lifecycle state was read from disk.
+    ///
+    /// The panel shows the live lifecycle run, but reading `.ocr/lifecycle` on
+    /// every tick would be a filesystem read per frame. Polling on a ~1 s
+    /// cadence keeps the panel fresh within a second of a `lifecycle` tool call
+    /// while costing nothing in the redraw path.
+    lifecycle_polled_at: Option<std::time::Instant>,
+    /// Last lifecycle snapshot read from disk, so the panel is not re-read per frame.
+    lifecycle_view: Option<sidebar::LifecycleView>,
     /// Chat pane rect in the last frame, for drag-selection hit-testing.
     chat_area: Option<Rect>,
     /// Scroll offset the chat was drawn at in the last frame, so a selection that
@@ -945,7 +985,10 @@ impl App {
             panel_cache: sidebar::PanelCache::new(),
             panel_version: 0,
             usage_meters: Vec::new(),
+            lifecycle_polled_at: None,
+            lifecycle_view: None,
             panel_area: None,
+            panel_hover: None,
             chat_area: None,
             chat_scroll: 0,
             chat_rows: 0,
@@ -1056,6 +1099,29 @@ impl App {
         self.panel_version = self.panel_version.wrapping_add(1);
     }
 
+    /// Read the workspace lifecycle state on a bounded cadence and bump the
+    /// panel version only when it actually changed.
+    ///
+    /// Called from the 80 ms ticker, but the file is read at most once a second
+    /// (`LIFECYCLE_POLL_INTERVAL`), and the panel is only invalidated when the
+    /// rendered snapshot differs. That keeps the redraw path free of both
+    /// polling and allocation while still showing a `lifecycle` tool call within
+    /// about a second.
+    fn poll_lifecycle(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.lifecycle_polled_at {
+            if now.duration_since(last) < LIFECYCLE_POLL_INTERVAL {
+                return;
+            }
+        }
+        self.lifecycle_polled_at = Some(now);
+        let view = self.panel_lifecycle();
+        if view != self.lifecycle_view {
+            self.lifecycle_view = view;
+            self.panel_version = self.panel_version.wrapping_add(1);
+        }
+    }
+
     /// Gather everything the side panel shows for the current session.
     ///
     /// **One session per project** (Cody Reichenbach's rule): a project folder runs
@@ -1070,10 +1136,41 @@ impl App {
             tokens: self.session.meta.tokens.total(),
             memory: self.memory_lines.clone(),
             todos: self.panel_todos(),
+            lifecycle: self.lifecycle_view.clone(),
             tools: self.panel_tools(),
             usage: self.usage_meters.clone(),
             running: self.running,
         }
+    }
+
+    /// Snapshot of this workspace's current lifecycle run for the side panel.
+    ///
+    /// `Lifecycle::current()` reads the run pointer and state file from
+    /// `<workspace>/.ocr/lifecycle`. It is only called when the panel rebuilds
+    /// (never per frame) and, for live updates, from the throttled poll in the
+    /// event loop — so a `lifecycle` tool call shows up in the panel within a
+    /// second without any per-frame filesystem access. A read error yields
+    /// `None`: a missing or transiently unreadable run must never break the
+    /// panel, and an empty workspace simply shows no LIFECYCLE section.
+    fn panel_lifecycle(&self) -> Option<sidebar::LifecycleView> {
+        let workspace = self.runtime.workspace();
+        let run = ocr_lifecycle::Lifecycle::new(workspace).current().ok()??;
+        Some(sidebar::LifecycleView {
+            phase: run.phase.as_str().to_string(),
+            status: run.status.clone(),
+            open_tasks: run.open_tasks(),
+            total_tasks: run.tasks.len(),
+            tasks: run
+                .tasks
+                .iter()
+                .take(sidebar::MAX_LIFECYCLE_TASKS)
+                .map(|task| sidebar::LifecycleTaskRow {
+                    id: task.id.clone(),
+                    title: task.title.clone(),
+                    status: task.status.clone(),
+                })
+                .collect(),
+        })
     }
 
     /// Most recent todo list the model wrote with `todowrite`.
@@ -1592,9 +1689,70 @@ impl App {
         })
     }
 
+    /// Track which panel row the pointer is on, resetting the marquee when it
+    /// moves to another row or leaves the panel.
+    ///
+    /// Only clipped rows can marquee; hovering any other row clears the state so
+    /// the previous row snaps back to its cached rendering. The offset resets to
+    /// zero on a row change so a long line starts from its beginning (Cody
+    /// Reichenbach: it must stop/reset when the pointer leaves or the row
+    /// changes).
+    fn hover_panel_row(&mut self, column: u16, row: u16) {
+        let hit = self.panel_area.and_then(|inner| {
+            let inside = column >= inner.x
+                && column < inner.x.saturating_add(inner.width)
+                && row >= inner.y
+                && row < inner.y.saturating_add(inner.height);
+            if !inside {
+                return None;
+            }
+            let offset = (row - inner.y) as usize;
+            let width = inner.width as usize;
+            // A row that already fits cannot scroll, so treat it as no hover.
+            self.panel_cache.overflow_len(offset, width)?;
+            Some(offset)
+        });
+        match (self.panel_hover, hit) {
+            (Some((old, _)), Some(new)) if old != new => self.panel_hover = Some((new, 0)),
+            (None, Some(new)) => self.panel_hover = Some((new, 0)),
+            (Some(_), None) => self.panel_hover = None,
+            _ => {}
+        }
+    }
+
+    /// Advance the marquee one column per tick while a clipped row is hovered.
+    ///
+    /// Driven by the 200 ms tick so the text ambles leftwards slowly enough to
+    /// read. Once the end of the line is reached the offset wraps to zero and
+    /// the text pauses briefly at its start, which reads as a loop rather than a
+    /// jump. Returns true when the panel must be redrawn.
+    fn step_marquee(&mut self) -> bool {
+        let Some((row, offset)) = self.panel_hover else {
+            return false;
+        };
+        let Some(width) = self.panel_area.map(|inner| inner.width as usize) else {
+            return false;
+        };
+        let Some(max) = self.panel_cache.overflow_len(row, width) else {
+            // The row no longer overflows (the input shrank or the panel grew).
+            self.panel_hover = None;
+            return true;
+        };
+        // Pause three ticks (600 ms) at the start of each pass so the beginning
+        // of the line is readable before it starts moving.
+        const PAUSE: usize = 3;
+        let next = if offset >= max + PAUSE { 0 } else { offset + 1 };
+        if next == offset {
+            return false;
+        }
+        self.panel_hover = Some((row, next));
+        true
+    }
+
     /// Handle wheel scrolling anywhere plus clicking/dragging the scrollbar thumb.
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
+            MouseEventKind::Moved => self.hover_panel_row(mouse.column, mouse.row),
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -3668,7 +3826,7 @@ impl App {
         }
         let inner_area = inner;
         let cache = &self.panel_cache;
-        render_cached_lines(frame.buffer_mut(), inner_area, cache.lines_slice());
+        render_panel_rows(frame.buffer_mut(), inner_area, cache, self.panel_hover);
         self.panel_area = Some(inner);
     }
 
@@ -3914,26 +4072,35 @@ fn friendly_model_name(reference: &str) -> String {
     out
 }
 
-/// Render pre-wrapped panel rows straight into the frame buffer.
+/// Draw the panel rows, swapping the one hovered clipped row for its marquee
+/// window.
 ///
-/// The side panel's rows are already wrapped and styled by
-/// [`sidebar::PanelCache`], so this copies them into the buffer untouched.
-/// `Paragraph` would need an owned `Text<'static>`, which forced a `to_vec()`
-/// of every cached row on every frame — the cache existed but never paid off.
-/// Writing through `Buffer::set_style` + `set_line` is allocation-free and
-/// respects the buffer's per-frame `reset()`.
-///
-/// Rows are clipped to `area` on both axes, so an overflowing panel never
-/// writes outside its rectangle.
-fn render_cached_lines(buffer: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+/// The marquee is deliberately here and not in [`sidebar::PanelCache::rebuild`]:
+/// the rows stay cached and only the hovered row is re-windowed from the full
+/// text already in the cache, so a scrolling line costs one `skip`/`take` per
+/// tick and never a rebuild.
+fn render_panel_rows(
+    buffer: &mut Buffer,
+    area: Rect,
+    cache: &sidebar::PanelCache,
+    hover: Option<(usize, usize)>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    // The panel paints its own background first, so blank rows match the panel.
     buffer.set_style(area, Style::default().bg(pal().raised));
-    for (row, line) in lines.iter().take(area.height as usize).enumerate() {
+    let width = area.width as usize;
+    let windowed = hover.and_then(|(row, offset)| cache.marquee_line(row, offset, width));
+    for (row, line) in cache.lines_slice().iter().take(area.height as usize).enumerate() {
         let y = area.y + row as u16;
-        buffer.set_line(area.x, y, line, area.width);
+        match &windowed {
+            Some(marquee) if hover.is_some_and(|(h, _)| h == row) => {
+                buffer.set_line(area.x, y, marquee, area.width);
+            }
+            _ => {
+                buffer.set_line(area.x, y, line, area.width);
+            }
+        }
     }
 }
 

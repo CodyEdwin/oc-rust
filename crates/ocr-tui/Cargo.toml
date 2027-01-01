@@ -17,6 +17,7 @@ libc.workspace = true
 ocr-agent = { path = "../ocr-agent" }
 ocr-auth = { path = "../ocr-auth" }
 ocr-config = { path = "../ocr-config" }
+ocr-lifecycle = { path = "../ocr-lifecycle" }
 ocr-memory = { path = "../ocr-memory" }
 ocr-provider = { path = "../ocr-provider" }
 ocr-session = { path = "../ocr-session" }

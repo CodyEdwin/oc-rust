@@ -32,6 +32,30 @@ pub const MAX_TODOS: usize = 6;
 /// Live tool calls listed in the panel.
 pub const MAX_TOOLS: usize = 6;
 
+/// Lifecycle task rows listed in the panel.
+///
+/// Small on purpose: the chat pane and the bottom status bar carry the run's
+/// detail, and the panel only has to make the current state readable at a
+/// glance. Twelve keeps a whole wave visible without letting a 40-task run
+/// swallow the todos and usage sections below it.
+pub const MAX_LIFECYCLE_TASKS: usize = 12;
+
+/// Glyph and style for one lifecycle task status.
+///
+/// `doing` is the only row that gets the accent colour: it is the one Cody
+/// Reichenbach is waiting on, so it should be the thing the eye finds first.
+fn lifecycle_task_glyph(status: &str, body: Style, dim: Style) -> (&'static str, Style) {
+    match status {
+        "done" => ("✔", dim),
+        "skipped" => ("⊘", dim),
+        "doing" => (
+            "▸",
+            Style::default().fg(pal().accent).add_modifier(Modifier::BOLD),
+        ),
+        _ => ("·", body),
+    }
+}
+
 /// One clickable row in the rendered panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelHit {
@@ -121,6 +145,39 @@ pub struct UsageMeter {
     pub percent: f64,
 }
 
+/// One task row of the lifecycle run shown in the panel.
+///
+/// A trimmed copy of the run's task list: the panel only ever needs the id,
+/// a short title and the status glyph, so the full `ocr_lifecycle::Task`
+/// (with its detail string) is never cloned per frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleTaskRow {
+    /// Stable id (`t1`, `t2`, ...).
+    pub id: String,
+    /// Short title.
+    pub title: String,
+    /// `todo`, `doing`, `done` or `skipped`.
+    pub status: String,
+}
+
+/// Snapshot of the workspace's current lifecycle run for the panel.
+///
+/// Plain data: gathered once when the panel rebuilds, never per frame, and
+/// never read from disk inside `render`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleView {
+    /// Phase name (`plan`, `build`, `verify`, ...).
+    pub phase: String,
+    /// Run status (`active`, `blocked`, `done`).
+    pub status: String,
+    /// Number of incomplete tasks, computed by the caller.
+    pub open_tasks: usize,
+    /// Total tasks in the run.
+    pub total_tasks: usize,
+    /// Bounded task rows.
+    pub tasks: Vec<LifecycleTaskRow>,
+}
+
 /// Everything the panel renders, gathered by the caller.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelInput {
@@ -136,6 +193,13 @@ pub struct PanelInput {
     pub memory: Vec<String>,
     /// Current todos.
     pub todos: Vec<TodoEntry>,
+    /// Current lifecycle run, when one exists for this workspace.
+    ///
+    /// Cody Reichenbach's rule: the panel must show the *lifecycle run's* task
+    /// list, not only what `todowrite` last wrote. The snapshot is plain data
+    /// so the panel stays unit-testable and never touches the filesystem
+    /// itself.
+    pub lifecycle: Option<LifecycleView>,
     /// Live tool calls of the running turn.
     pub tools: Vec<ToolEntry>,
     /// Usage meters from Go `/v1/usage`, empty until fetched.
@@ -151,6 +215,25 @@ pub struct PanelCache {
     width: usize,
     lines: Vec<Line<'static>>,
     hits: Vec<PanelHit>,
+    /// Rows that had to be clipped to the panel width, with their complete text.
+    ///
+    /// Sparse and in row order: only the rows that actually overflow are kept,
+    /// so a panel with nothing long to show costs one empty `Vec`. Keeping the
+    /// full text here is what makes the horizontal marquee cheap — a hovered
+    /// row is re-windowed from this cached string, so nothing is rebuilt and no
+    /// input is re-gathered per frame.
+    clipped: Vec<ClippedRow>,
+}
+
+/// One clipped row: its complete text and the style it is drawn in.
+#[derive(Clone, Debug)]
+struct ClippedRow {
+    /// Row offset inside the panel's inner area.
+    row: usize,
+    /// Untruncated row text, prefix included (glyph, task id, score suffix).
+    text: String,
+    /// Style for the whole row.
+    style: Style,
 }
 
 impl PanelCache {
@@ -201,6 +284,42 @@ impl PanelCache {
     pub fn invalidate(&mut self) {
         self.lines.clear();
         self.hits.clear();
+        self.clipped.clear();
+    }
+
+    /// How far a row can scroll sideways before its end is reached.
+    ///
+    /// `None` when the row is not clipped (nothing to marquee) — that is the
+    /// single probe the caller needs both to decide whether a hovered row
+    /// should scroll and to loop the offset. Cheap: a linear scan over the
+    /// handful of clipped rows, never a rebuild.
+    pub fn overflow_len(&self, row: usize, width: usize) -> Option<usize> {
+        let clipped = self.clipped.iter().find(|c| c.row == row)?;
+        let width = width.max(1);
+        clipped
+            .text
+            .chars()
+            .count()
+            .checked_sub(width)
+            .filter(|max| *max > 0)
+    }
+
+    /// The hovered row re-windowed at `offset`, or `None` when there is nothing
+    /// to scroll.
+    ///
+    /// This is the whole marquee: one `skip`/`take` over the cached full text
+    /// and one `Line` for the single hovered row. No rebuild, no input
+    /// re-gather, no allocation of the other rows. `offset == 0` returns `None`
+    /// so the row keeps its normal rendering (which, for a tool row, still
+    /// carries its ✓/✗ status suffix) until the first step is taken.
+    pub fn marquee_line(&self, row: usize, offset: usize, width: usize) -> Option<Line<'static>> {
+        if offset == 0 {
+            return None;
+        }
+        let max = self.overflow_len(row, width)?;
+        let clipped = self.clipped.iter().find(|c| c.row == row)?;
+        let window: String = clipped.text.chars().skip(offset.min(max)).take(width).collect();
+        Some(Line::from(Span::styled(window, clipped.style)))
     }
 
     /// Rebuild rows and hits for the given width.
@@ -208,6 +327,9 @@ impl PanelCache {
         let width = width.max(8);
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut hits: Vec<PanelHit> = Vec::new();
+        // Rows whose full text did not fit the width: kept so a hovered row can
+        // be re-windowed (horizontal marquee) without rebuilding anything.
+        let mut clipped: Vec<ClippedRow> = Vec::new();
         let heading = Style::default().fg(pal().muted).add_modifier(Modifier::BOLD);
         let body = Style::default().fg(pal().muted);
         let dim = Style::default().fg(pal().muted_dim);
@@ -233,20 +355,55 @@ impl PanelCache {
             lines.push(Line::from(Span::styled("TODOS", heading)));
             for todo in input.todos.iter().take(MAX_TODOS) {
                 let style = if todo.is_done() { dim } else { body };
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{} {}",
-                        todo.glyph(),
-                        truncate(&todo.content, width.saturating_sub(3))
-                    ),
-                    style,
-                )));
+                let full = format!("{} {}", todo.glyph(), todo.content);
+                let row = lines.len();
+                if full.chars().count() > width {
+                    clipped.push(ClippedRow {
+                        row,
+                        text: full.clone(),
+                        style,
+                    });
+                }
+                lines.push(Line::from(Span::styled(truncate(&full, width), style)));
             }
             if input.todos.len() > MAX_TODOS {
                 lines.push(Line::from(Span::styled(
                     format!("+{} more", input.todos.len() - MAX_TODOS),
                     dim,
                 )));
+            }
+        }
+
+        // --- lifecycle run ---------------------------------------------------
+        // Cody Reichenbach's rule: the panel shows the *lifecycle run's* tasks,
+        // not only what `todowrite` last wrote. Phase and open counts sit in a
+        // one-line header so a long run still fits the panel; the rows below are
+        // compact "t1 ▸ title" lines with a status glyph.
+        if let Some(run) = &input.lifecycle {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "LIFECYCLE · {} · {}/{} open",
+                    run.phase, run.open_tasks, run.total_tasks
+                ),
+                heading,
+            )));
+            for task in run.tasks.iter().take(MAX_LIFECYCLE_TASKS) {
+                let (glyph, style) = lifecycle_task_glyph(&task.status, body, dim);
+                let full = format!("{glyph} {} {}", task.id, task.title);
+                let row = lines.len();
+                if full.chars().count() > width {
+                    clipped.push(ClippedRow {
+                        row,
+                        text: full.clone(),
+                        style,
+                    });
+                }
+                lines.push(Line::from(Span::styled(truncate(&full, width), style)));
+            }
+            if run.total_tasks > run.tasks.len().min(MAX_LIFECYCLE_TASKS) {
+                let hidden = run.total_tasks - run.tasks.len().min(MAX_LIFECYCLE_TASKS);
+                lines.push(Line::from(Span::styled(format!("+{hidden} more"), dim)));
             }
         }
 
@@ -277,12 +434,23 @@ impl PanelCache {
                 } else {
                     Style::default().fg(pal().accent)
                 };
-                let label = format!(
-                    "{glyph} {} {status}",
-                    truncate(&display_tool_name(&tool.name), width.saturating_sub(5))
-                );
+                // Keep the trailing ✓/✗ status suffix visible in the normal
+                // rendering, but record the full untruncated label so the hover
+                // marquee can scroll the whole thing (suffix included) sideways.
+                let name = display_tool_name(&tool.name);
+                let clipped_name = truncate(&name, width.saturating_sub(5));
+                let label = format!("{glyph} {clipped_name} {status}");
+                let row = lines.len();
+                let full = format!("{glyph} {name} {status}");
+                if full.chars().count() > width {
+                    clipped.push(ClippedRow {
+                        row,
+                        text: full,
+                        style,
+                    });
+                }
                 hits.push(PanelHit {
-                    row: lines.len(),
+                    row,
                     action: PanelAction::Tool(tool.call_id.clone()),
                 });
                 lines.push(Line::from(Span::styled(label, style)));
@@ -324,6 +492,7 @@ impl PanelCache {
         self.width = width;
         self.lines = lines;
         self.hits = hits;
+        self.clipped = clipped;
     }
 }
 
@@ -348,6 +517,29 @@ mod tests {
                     status: "in_progress".into(),
                 },
             ],
+            lifecycle: Some(LifecycleView {
+                phase: "build".into(),
+                status: "active".into(),
+                open_tasks: 2,
+                total_tasks: 3,
+                tasks: vec![
+                    LifecycleTaskRow {
+                        id: "t1".into(),
+                        title: "Terminal window title".into(),
+                        status: "done".into(),
+                    },
+                    LifecycleTaskRow {
+                        id: "t2".into(),
+                        title: "Bash alias before the gate".into(),
+                        status: "doing".into(),
+                    },
+                    LifecycleTaskRow {
+                        id: "t3".into(),
+                        title: "Loop safeguards".into(),
+                        status: "todo".into(),
+                    },
+                ],
+            }),
             tools: vec![ToolEntry {
                 call_id: "call_1".into(),
                 name: "shell".into(),
@@ -525,5 +717,157 @@ mod tests {
             "a running tool shows the spinner mark: {rendered}"
         );
         assert!(rendered.contains("✗"), "a failed tool shows an x: {rendered}");
+    }
+
+    /// The panel must show the workspace's *lifecycle run* tasks, not only what
+    /// `todowrite` last wrote, and a `doing` row must be visually distinct.
+    #[test]
+    fn the_lifecycle_run_shows_its_phase_counts_and_task_rows() {
+        let mut cache = PanelCache::new();
+        let rendered = text(cache.lines(1, 34, &input()));
+        assert!(
+            rendered.contains("LIFECYCLE · build"),
+            "the run's phase is in the header: {rendered}"
+        );
+        assert!(
+            rendered.contains("2/3 open"),
+            "open/total counts are shown: {rendered}"
+        );
+        for id in ["t1", "t2", "t3"] {
+            assert!(rendered.contains(id), "task {id} is listed: {rendered}");
+        }
+        assert!(
+            rendered.contains("Terminal window title"),
+            "task titles are truncated to the panel, not dropped: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_long_run_is_capped_with_a_more_marker() {
+        let mut panel = input();
+        panel.lifecycle = Some(LifecycleView {
+            phase: "build".into(),
+            status: "active".into(),
+            open_tasks: 40,
+            total_tasks: 40,
+            tasks: (0..MAX_LIFECYCLE_TASKS)
+                .map(|i| LifecycleTaskRow {
+                    id: format!("t{}", i + 1),
+                    title: "a task".into(),
+                    status: "todo".into(),
+                })
+                .collect(),
+        });
+        let mut cache = PanelCache::new();
+        let rendered = text(cache.lines(1, 34, &panel));
+        assert!(
+            rendered.contains(&format!("+{} more", 40 - MAX_LIFECYCLE_TASKS)),
+            "the capped overflow is summarised: {rendered}"
+        );
+    }
+
+    /// A workspace with no run must not render an empty LIFECYCLE section.
+    #[test]
+    fn no_lifecycle_run_renders_no_section() {
+        let mut panel = input();
+        panel.lifecycle = None;
+        let mut cache = PanelCache::new();
+        let rendered = text(cache.lines(1, 34, &panel));
+        assert!(!rendered.contains("LIFECYCLE"), "no run, no section: {rendered}");
+    }
+
+    /// A row wider than the panel must report its overflow so the caller knows to
+    /// marquee it, and a row that fits must report nothing.
+    #[test]
+    fn a_clipped_row_reports_its_overflow_and_a_fitting_row_reports_none() {
+        let mut cache = PanelCache::new();
+        let mut panel = input();
+        panel.lifecycle = Some(LifecycleView {
+            phase: "build".into(),
+            status: "active".into(),
+            open_tasks: 1,
+            total_tasks: 1,
+            tasks: vec![LifecycleTaskRow {
+                id: "t1".into(),
+                title: "a task title far too long to fit in a narrow panel".into(),
+                status: "doing".into(),
+            }],
+        });
+        let row = {
+            let lines = cache.lines(1, 20, &panel);
+            lines
+                .iter()
+                .position(|line| text(std::slice::from_ref(line)).contains("t1"))
+                .expect("lifecycle row rendered")
+        };
+        let overflow = cache
+            .overflow_len(row, 20)
+            .expect("a truncated row reports its overflow");
+        assert!(overflow > 0, "overflow is positive: {overflow}");
+        // A row that fits (the short_id is short at this width) reports nothing.
+        let short = {
+            let lines = cache.lines(1, 20, &panel);
+            lines
+                .iter()
+                .position(|line| text(std::slice::from_ref(line)).contains("ses_1234"))
+                .expect("short id row rendered")
+        };
+        assert_eq!(cache.overflow_len(short, 20), None);
+    }
+
+    /// The marquee window is the cached full text shifted by `offset`, so the
+    /// hovered row advances through its whole text without a rebuild.
+    #[test]
+    fn the_marquee_window_advances_through_the_full_row_text() {
+        let mut cache = PanelCache::new();
+        let mut panel = input();
+        panel.lifecycle = Some(LifecycleView {
+            phase: "build".into(),
+            status: "active".into(),
+            open_tasks: 1,
+            total_tasks: 1,
+            tasks: vec![LifecycleTaskRow {
+                id: "t1".into(),
+                title: "0123456789abcdefghijklmnopqrstuvwxyz".into(),
+                status: "doing".into(),
+            }],
+        });
+        let lines = cache.lines(1, 20, &panel);
+        let row = lines
+            .iter()
+            .position(|line| text(std::slice::from_ref(line)).contains("t1"))
+            .expect("lifecycle row rendered");
+
+        // offset 0 keeps the normal rendering (so a tool row keeps its suffix).
+        assert!(cache.marquee_line(row, 0, 20).is_none());
+
+        let first = cache.marquee_line(row, 1, 20).expect("offset 1 window");
+        let last = cache.marquee_line(row, 999, 20).expect("deep offset window");
+        let first_text = text(std::slice::from_ref(&first));
+        let last_text = text(std::slice::from_ref(&last));
+        assert_ne!(first_text, last_text, "the window advances");
+        assert!(
+            last_text.ends_with("z"),
+            "the window reaches the end of the full text: {last_text}"
+        );
+        for window in [&first_text, &last_text] {
+            assert!(
+                window.chars().count() <= 20,
+                "the window never exceeds the panel width: {window}"
+            );
+        }
+    }
+
+    /// Hovering a row that fits must not produce a marquee window at all.
+    #[test]
+    fn a_fitting_row_has_no_marquee_window() {
+        let mut cache = PanelCache::new();
+        let panel = input();
+        let lines = cache.lines(1, 20, &panel);
+        let row = lines
+            .iter()
+            .position(|line| text(std::slice::from_ref(line)).contains("ses_1234"))
+            .expect("short id row rendered");
+        assert!(cache.marquee_line(row, 3, 20).is_none());
     }
 }
