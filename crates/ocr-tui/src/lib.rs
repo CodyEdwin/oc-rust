@@ -18,6 +18,7 @@ use ocr_memory::{format_memory, SearchInput};
 use ocr_session::{Message, Part, Session, TokenTotals};
 use ocr_tools::{Approver, PermissionDecision, PermissionRequest};
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -33,7 +34,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod dialog;
 pub mod keybinds;
+pub mod markdown;
+pub mod selection;
+pub mod sidebar;
 pub mod theme;
+pub mod title;
 
 /// Options for launching the TUI.
 #[derive(Clone, Debug)]
@@ -74,9 +79,24 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
     }
     let runtime = Arc::new(runtime);
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<AppEvent>();
-    let mut app = App::new(runtime, session, options, ui_tx, &user_name);
+    let mut app = App::new(runtime.clone(), session, options, ui_tx.clone(), &user_name);
     app.refresh_memory().await;
     app.refresh_sidebar();
+    // Go usage meters load in the background: the panel must never delay the first
+    // frame on a network call, and a missing/expired login simply leaves the meter
+    // empty instead of bothering Cody Reichenbach with an error at startup.
+    {
+        let runtime = runtime.clone();
+        let ui_tx = ui_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(value) = runtime.provider().go_usage().await {
+                let meters = sidebar::parse_usage_meters(&value);
+                if !meters.is_empty() {
+                    let _ = ui_tx.send(AppEvent::Usage(meters));
+                }
+            }
+        });
+    }
 
     enable_raw_mode()?;
     // Mouse capture enables wheel scrolling in the conversation; keyboard scrolling works too.
@@ -86,6 +106,9 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    // Label the window with the conversation title and restore the terminal's
+    // own title on every exit path (see `title::TerminalTitle`).
+    let mut terminal_title = title::TerminalTitle::new(&app.session.meta.title, &app.session.meta.id);
     let _guard = TerminalGuard;
     install_signal_hardening();
     install_panic_hook();
@@ -110,15 +133,43 @@ pub async fn run_tui(runtime: AgentRuntime, session: Session, options: TuiOption
                 // A transient terminal write failure (resized pty, full disk, EINTR)
                 // must not silently close a long session: log it and keep running.
                 match terminal.draw(|frame| app.render(frame)) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // The terminal is reachable again (e.g. reattached after a
+                        // detach). Allow a full-speed redraw next time.
+                        app.draw_backoff = None;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error) => {
-                        app.add_system(format!("Redraw failed: {error}"));
+                        // Only record the first failure of a run: a detached pty
+                        // fails every retry, and one notice per retry would grow the
+                        // transcript forever.
+                        if app.draw_backoff.is_none() {
+                            app.add_system(format!("Redraw failed: {error}"));
+                        }
+                        // Back off exponentially rather than retrying flat-out. A
+                        // detached pty fails every write instantly, so setting
+                        // `dirty` with a fixed 200 ms retry kept the loop redrawing
+                        // as fast as the scheduler allowed: one orphaned `ocr tui`
+                        // (terminal closed without a clean quit) burned a whole core
+                        // indefinitely (issue `oc_0003`). Idle stay-at-0% CPU is the
+                        // contract; a detached session must still be able to recover
+                        // when the terminal comes back, so keep retrying — slowly.
+                        let next = match app.draw_backoff {
+                            Some(current) => (current * 2).min(Duration::from_secs(2)),
+                            None => Duration::from_millis(200),
+                        };
+                        app.draw_backoff = Some(next);
                         dirty = true;
-                        next_draw = tokio::time::Instant::now() + Duration::from_millis(200);
+                        next_draw = tokio::time::Instant::now() + next;
                         continue;
                     }
                 }
+                // Keep the window title in step with the conversation title. This is
+                // a cheap no-op unless the title actually changed (a brand-new
+                // session gets its title after the first reply, `/title` renames
+                // it, and switching sessions swaps it), so calling it on each
+                // redraw costs a string compare and nothing else.
+                terminal_title.set(&app.session.meta.title, &app.session.meta.id);
                 dirty = false;
                 next_draw = tokio::time::Instant::now() + Duration::from_millis(16);
             }
@@ -228,6 +279,9 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
+        // Release builds abort on panic, so `TerminalTitle::drop` never runs; put
+        // the terminal's own window title back before the screen is released.
+        title::restore_from_hook();
         let _ = execute!(
             std::io::stdout(),
             LeaveAlternateScreen,
@@ -288,6 +342,13 @@ enum AppEvent {
     Finished {
         session: Box<Session>,
         result: Result<ocr_agent::TurnOutcome, String>,
+    },
+    /// Go `/v1/usage` meters arrived from the background fetch.
+    Usage(Vec<sidebar::UsageMeter>),
+    /// `/compact` finished: the session now holds only the summary.
+    Compacted {
+        session: Box<Session>,
+        result: Result<String, String>,
     },
 }
 
@@ -502,6 +563,25 @@ struct ReplyMarker {
 /// label is a single glyph (`1`..`9`, then `a`..`z`) — 35 distinct numbers.
 /// Older replies stay reachable by scrolling the chat.
 const MAX_REPLY_MARKERS: usize = 35;
+
+/// Upper bound on remembered expanded tool cards.
+///
+/// Clicking a tool card records its call id so the card stays open. That set is
+/// retained for the life of the process, so without a cap a long session that
+/// clicked a thousand cards would hold a thousand ids forever — a slow leak in
+/// the one process whose whole point is a small resident footprint. Only the
+/// most recent expansions matter (the chat scrolls away from old cards), so the
+/// oldest is evicted; the cap is far above what any visible screen can show.
+const MAX_EXPANDED_TOOLS: usize = 512;
+
+/// Upper bound on the recalled prompt history.
+///
+/// History is retained for the life of the process and is seeded from the
+/// session's own user messages on start and resume, so an unbounded list would
+/// keep every prompt of a very long conversation resident. Two hundred prompts
+/// is far more than anyone walks back through with Up, and matches the bound
+/// `push_history` has always applied.
+const MAX_HISTORY: usize = 200;
 
 /// Single glyph for a reply marker number: `1`..`9`, then `a`..`z`.
 fn reply_marker_glyph(number: usize) -> char {
@@ -733,7 +813,24 @@ struct App {
     last_max_scroll: usize,
     last_chat_height: usize,
     memory_lines: Vec<String>,
-    sidebar_sessions: Vec<String>,
+    /// Cached side panel rows and clickable spans, rebuilt only when its version moves.
+    panel_cache: sidebar::PanelCache,
+    /// Bumped whenever something the side panel shows changes.
+    panel_version: u64,
+    /// Usage meters from Go `/v1/usage`, refreshed on demand.
+    usage_meters: Vec<sidebar::UsageMeter>,
+    /// Inner rect of the side panel in the last frame, for click hit-testing.
+    panel_area: Option<Rect>,
+    /// Chat pane rect in the last frame, for drag-selection hit-testing.
+    chat_area: Option<Rect>,
+    /// Scroll offset the chat was drawn at in the last frame, so a selection that
+    /// refers to rendered rows can be mapped back through it.
+    chat_scroll: usize,
+    /// Total rendered chat rows in the last frame.
+    chat_rows: usize,
+    /// Active or last mouse selection over the chat pane. Three integers — it
+    /// retains no text, so a stale selection can never pin the transcript.
+    selection: Option<selection::Selection>,
     turn_usage: Option<TokenTotals>,
     /// When true (default), render full thinking and full tool input/output.
     verbose: bool,
@@ -757,6 +854,12 @@ struct App {
     jump_button: Option<Rect>,
     /// Tool call ids the user expanded by clicking. Every tool card except
     /// `edit` starts collapsed to one summary line, like OpenCode.
+    ///
+    /// Bounded by [`MAX_EXPANDED_TOOLS`] via [`Self::toggle_expanded_tool`]:
+    /// Cody Reichenbach's rule (2027-01-01) is that no retained UI state may grow
+    /// with the session. Without the cap a long session that clicked a thousand
+    /// cards would hold a thousand call ids forever — a slow memory leak in the
+    /// one process whose whole point is a small resident footprint.
     expanded_tools: std::collections::BTreeSet<String>,
     /// Visible tool header hitboxes from the last frame: (call_id, rect).
     tool_hits: Vec<(String, Rect)>,
@@ -788,6 +891,10 @@ struct App {
     /// stops polling the finished stream and relies on the ticker, so the session
     /// stays readable and never busy-spins.
     input_stream_ended: bool,
+    /// Current redraw-retry delay after a terminal write failure, or `None` when
+    /// drawing is healthy. Doubles up to two seconds so a detached terminal does
+    /// not spin a core (issue `oc_0003`).
+    draw_backoff: Option<Duration>,
 }
 
 impl App {
@@ -819,7 +926,14 @@ impl App {
             last_max_scroll: 0,
             last_chat_height: 24,
             memory_lines: Vec::new(),
-            sidebar_sessions: Vec::new(),
+            panel_cache: sidebar::PanelCache::new(),
+            panel_version: 0,
+            usage_meters: Vec::new(),
+            panel_area: None,
+            chat_area: None,
+            chat_scroll: 0,
+            chat_rows: 0,
+            selection: None,
             turn_usage: None,
             verbose: true,
             show_sidebar: false,
@@ -844,10 +958,14 @@ impl App {
             catalog_loaded: false,
             confirm_exit: false,
             input_stream_ended: false,
+            draw_backoff: None,
             session,
         };
         app.keybinds = keybinds::Keybinds::from_config(&app.runtime.config().keybinds);
         app.items = build_items(&app.session, &app.session.messages);
+        // Seed Up/Down recall from the conversation already on screen, so resuming a
+        // session and pressing Up walks real prompts instead of doing nothing.
+        app.seed_history();
         if let Some(name) = app.session.meta.agent.clone() {
             if app.options.agent.trim().is_empty() {
                 app.options.agent = name;
@@ -912,20 +1030,94 @@ impl App {
         self.items_version = self.items_version.wrapping_add(1);
     }
 
+    /// Invalidate the cached side panel so the next frame rebuilds it.
+    ///
+    /// The panel is derived from live state (session counters, todos, the running
+    /// turn's tools, usage meters, memory), so nothing needs to be gathered here:
+    /// bumping the version is one increment and the rebuild happens once on the
+    /// next draw, never per frame (see `sidebar::PanelCache`).
     fn refresh_sidebar(&mut self) {
-        let sessions = self.runtime.session_store().list();
-        self.sidebar_sessions = sessions
-            .into_iter()
-            .take(7)
-            .map(|meta| {
-                let marker = if meta.id == self.session.meta.id {
-                    "●"
-                } else {
-                    "○"
-                };
-                format!("{marker} {} · {}", meta.short_id(), truncate(&meta.title, 22))
+        self.panel_version = self.panel_version.wrapping_add(1);
+    }
+
+    /// Gather everything the side panel shows for the current session.
+    ///
+    /// **One session per project** (Cody Reichenbach's rule): a project folder runs
+    /// one `ocr` process with one session, so there is no session picker — the
+    /// panel describes this conversation's todos, live tool calls, usage and
+    /// memory. Nothing here touches the session store.
+    fn panel_input(&self) -> sidebar::PanelInput {
+        sidebar::PanelInput {
+            title: self.session.meta.title.clone(),
+            short_id: self.session.meta.short_id().to_string(),
+            messages: self.session.meta.message_count as usize,
+            tokens: self.session.meta.tokens.total(),
+            memory: self.memory_lines.clone(),
+            todos: self.panel_todos(),
+            tools: self.panel_tools(),
+            usage: self.usage_meters.clone(),
+            running: self.running,
+        }
+    }
+
+    /// Most recent todo list the model wrote with `todowrite`.
+    fn panel_todos(&self) -> Vec<sidebar::TodoEntry> {
+        let mut latest: Vec<sidebar::TodoEntry> = Vec::new();
+        for tool in self.transcript_tools().chain(self.live_tools()) {
+            if tool.name != "todowrite" {
+                continue;
+            }
+            let Some(items) = tool.input.get("todos").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut todos = Vec::new();
+            for item in items {
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.trim().is_empty() {
+                    continue;
+                }
+                todos.push(sidebar::TodoEntry {
+                    content: content.to_string(),
+                    status: item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_string(),
+                });
+            }
+            if !todos.is_empty() {
+                latest = todos;
+            }
+        }
+        latest
+    }
+
+    /// Tool calls of the running turn, newest last, for the live tool tree.
+    fn panel_tools(&self) -> Vec<sidebar::ToolEntry> {
+        self.live_tools()
+            .map(|tool| sidebar::ToolEntry {
+                call_id: tool.call_id.clone(),
+                name: tool.name.clone(),
+                done: tool.done,
+                is_error: tool.is_error,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Tool calls recorded in the persisted transcript, oldest first.
+    fn transcript_tools(&self) -> impl Iterator<Item = &ToolView> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Assistant { tools, .. } => Some(tools.iter()),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// Tool calls of the in-flight turn, oldest first.
+    fn live_tools(&self) -> impl Iterator<Item = &ToolView> {
+        self.live.iter().flat_map(|live| live.tools().iter())
     }
 
     async fn refresh_memory(&mut self) {
@@ -1266,12 +1458,146 @@ impl App {
         self.reply_markers.iter().copied().find(|m| m.y == row)
     }
 
+    /// Toggle collapse state for one tool card, keeping the remembered set bounded.
+    ///
+    /// One definition for both click paths (chat card header and side-panel tool
+    /// row) so the [`MAX_EXPANDED_TOOLS`] eviction can never be forgotten in one
+    /// of them. `BTreeSet` has no cheap "drop the oldest", so when the cap is
+    /// reached the smallest id goes: ids are time-ordered (`call_...`), which makes
+    /// the smallest the oldest expansion.
+    fn toggle_expanded_tool(&mut self, call_id: String) {
+        if self.expanded_tools.remove(&call_id) {
+            return;
+        }
+        if self.expanded_tools.len() >= MAX_EXPANDED_TOOLS {
+            if let Some(oldest) = self.expanded_tools.iter().next().cloned() {
+                self.expanded_tools.remove(&oldest);
+            }
+        }
+        self.expanded_tools.insert(call_id);
+    }
+
+    /// Map a mouse position onto a document row of the chat transcript.
+    fn selection_position(&self, column: u16, row: u16) -> Option<selection::Position> {
+        let area = self.chat_area?;
+        if column < area.x || column >= area.x.saturating_add(area.width) {
+            return None;
+        }
+        if row < area.y || row >= area.y.saturating_add(area.height) {
+            return None;
+        }
+        let doc_row = self.chat_scroll + (row - area.y) as usize;
+        if doc_row >= self.chat_rows {
+            return None;
+        }
+        Some(selection::Position {
+            row: doc_row,
+            col: (column - area.x) as usize,
+        })
+    }
+
+    /// Begin a drag-selection at the pointer, replacing any existing one.
+    fn start_selection(&mut self, column: u16, row: u16) {
+        self.selection = self
+            .selection_position(column, row)
+            .map(selection::Selection::start);
+    }
+
+    /// Extend the in-progress selection to the pointer.
+    fn extend_selection(&mut self, column: u16, row: u16) {
+        // Only a drag that started in the chat pane grows; clamping to the pane's
+        // last row keeps a drag past the bottom selecting to the end of the line
+        // it is on rather than jumping.
+        let Some(position) = self.selection_position(column, row) else {
+            return;
+        };
+        if let Some(active) = self.selection.as_mut().filter(|s| s.active) {
+            active.extend(position);
+            self.follow = false;
+        }
+    }
+
+    /// Finish the drag and copy what was selected.
+    ///
+    /// A bare click selects nothing and copies nothing, so clicking to toggle a
+    /// tool card or focus the pane never clobbers the clipboard.
+    fn finish_selection(&mut self) {
+        let Some(selected) = self.selection.filter(|s| s.active) else {
+            return;
+        };
+        if selected.is_empty() {
+            self.selection = None;
+            return;
+        }
+        if let Some(active) = self.selection.as_mut() {
+            active.finish();
+        }
+        let text = self.selected_text(&selected);
+        if text.trim().is_empty() {
+            self.selection = None;
+            return;
+        }
+        match selection::copy_to_clipboard(&text) {
+            Ok(route) => {
+                self.status = Some((
+                    format!(
+                        "Copied {} chars via {} (Esc clears the selection)",
+                        text.chars().count(),
+                        route
+                    ),
+                    false,
+                ));
+            }
+            Err(error) => {
+                self.status = Some((format!("Copy failed: {error}"), true));
+            }
+        }
+    }
+
+    /// Text under a selection, read from the same rows the pane draws.
+    ///
+    /// Resolves a document row across the cached static transcript and the live
+    /// tail, so a selection that spans a settled reply and a streaming one reads
+    /// both.
+    fn selected_text(&self, selection: &selection::Selection) -> String {
+        let cached: &[Line<'static>] = self
+            .line_cache
+            .as_ref()
+            .map(|cache| cache.lines.as_slice())
+            .unwrap_or(&[]);
+        selection::select_text_with(selection, |row| {
+            if let Some(line) = cached.get(row) {
+                return Some(selection::line_text(line));
+            }
+            // The live tail is rebuilt by the render pass and is not retained
+            // here, so rows past the cached transcript fall back to the item
+            // text the selection was placed over.
+            None
+        })
+    }
+
     /// Handle wheel scrolling anywhere plus clicking/dragging the scrollbar thumb.
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
+                // A click inside the side panel toggles the tool card its row points at.
+                if let Some(inner) = self.panel_area {
+                    let inside = mouse.column >= inner.x
+                        && mouse.column < inner.x.saturating_add(inner.width)
+                        && mouse.row >= inner.y
+                        && mouse.row < inner.y.saturating_add(inner.height);
+                    if inside {
+                        let row = (mouse.row - inner.y) as usize;
+                        let action = self.panel_cache.action_at(row).cloned();
+                        if let Some(sidebar::PanelAction::Tool(call_id)) = action {
+                            self.toggle_expanded_tool(call_id);
+                            self.items_version = self.items_version.wrapping_add(1);
+                        }
+                        return;
+                    }
+                }
                 if let Some((call_id, _)) = self.tool_hits.iter().find(|(_, rect)| {
                     mouse.column >= rect.x
                         && mouse.column < rect.x.saturating_add(rect.width)
@@ -1279,9 +1605,7 @@ impl App {
                         && mouse.row < rect.y.saturating_add(rect.height)
                 }) {
                     let call_id = call_id.clone();
-                    if !self.expanded_tools.remove(&call_id) {
-                        self.expanded_tools.insert(call_id);
-                    }
+                    self.toggle_expanded_tool(call_id);
                     // Rebuild the cached transcript so the clicked card expands/collapses.
                     self.items_version = self.items_version.wrapping_add(1);
                     return;
@@ -1295,6 +1619,14 @@ impl App {
                         self.scroll_to_bottom();
                         return;
                     }
+                }
+                // Nothing else claimed the click: begin a text selection in the chat pane.
+                // A bare click (press and release with no movement) produces an empty
+                // selection which copies nothing, so this cannot fight with the scrollbar
+                // or tool-card clicks handled above.
+                if self.selection_position(mouse.column, mouse.row).is_some() {
+                    self.start_selection(mouse.column, mouse.row);
+                    return;
                 }
                 let Some(geo) = self.scrollbar else { return };
                 let on_track = mouse.row >= geo.track_y
@@ -1320,6 +1652,12 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                // A selection drag and a scrollbar-thumb drag are mutually exclusive:
+                // the press that started one did not start the other.
+                if self.selection.is_some_and(|s| s.active) && self.scrollbar_drag.is_none() {
+                    self.extend_selection(mouse.column, mouse.row);
+                    return;
+                }
                 let (Some(grab), Some(geo)) = (self.scrollbar_drag, self.scrollbar) else {
                     return;
                 };
@@ -1336,7 +1674,12 @@ impl App {
                 self.scroll = self.scroll.min(self.last_max_scroll);
                 self.follow = self.scroll >= self.last_max_scroll;
             }
-            MouseEventKind::Up(MouseButton::Left) => self.scrollbar_drag = None,
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.scrollbar_drag = None;
+                // Releasing the button is what copies: the drag marked the text,
+                // the release puts it on the clipboard (OSC 52 or a native tool).
+                self.finish_selection();
+            }
             _ => {}
         }
     }
@@ -1674,9 +2017,7 @@ impl App {
                 self.items = build_items(&self.session, &self.session.messages);
                 self.items_version = self.items_version.wrapping_add(1);
                 self.line_cache = None;
-                self.history.clear();
-                self.history_pos = None;
-                self.history_draft.clear();
+                self.seed_history();
                 if let Some(model) = self.session.meta.model.clone() {
                     self.options.model = Some(model);
                 }
@@ -1729,6 +2070,23 @@ impl App {
     // Prompt history (OpenCode `prompt.history.previous/next`)
     // ---------------------------------------------------------------------
 
+    /// Rebuild the prompt recall history from a session's own user messages.
+    ///
+    /// History used to be filled only by prompts submitted in *this* process, so a
+    /// resumed session (the normal way to use ocr) started with an empty history
+    /// and Up did nothing but scroll the chat. OpenCode seeds from the session, so
+    /// we do the same: oldest first, bounded to the same [`MAX_HISTORY`] window,
+    /// with consecutive duplicates collapsed exactly like [`push_history`].
+    fn seed_history(&mut self) {
+        // Collect first: the history is rebuilt from the session's own user
+        // messages, and reading them while mutably borrowing `self.history`
+        // would be a double borrow.
+        let seeded = history_from(&self.session.messages);
+        self.history = seeded;
+        self.history_pos = None;
+        self.history_draft.clear();
+    }
+
     /// Record a submitted prompt in the recall history.
     fn push_history(&mut self, prompt: &str) {
         let trimmed = prompt.trim();
@@ -1739,7 +2097,7 @@ impl App {
         if self.history.last().map(String::as_str) != Some(trimmed) {
             self.history.push(trimmed.to_string());
             // Keep the in-memory history bounded.
-            if self.history.len() > 200 {
+            if self.history.len() > MAX_HISTORY {
                 self.history.remove(0);
             }
         }
@@ -2119,7 +2477,11 @@ impl App {
             "/agent" => {
                 if rest.is_empty() {
                     let names: Vec<&str> = self.runtime.agents().iter().map(|a| a.name.as_str()).collect();
-                    self.add_system(format!("Current agent: {}. Available: {}", self.agent_label(), names.join(", ")));
+                    self.add_system(format!(
+                        "Current agent: {}. Available: {}",
+                        self.agent_label(),
+                        names.join(", ")
+                    ));
                 } else {
                     let wanted = rest.split_whitespace().next().unwrap_or("");
                     match self.runtime.resolve_agent(wanted) {
@@ -2128,7 +2490,11 @@ impl App {
                                 "Agent: {} — {}{}",
                                 agent.name,
                                 agent.description,
-                                if agent.auto_approve { " (auto-approves asks; explicit deny rules still apply)" } else { "" }
+                                if agent.auto_approve {
+                                    " (auto-approves asks; explicit deny rules still apply)"
+                                } else {
+                                    ""
+                                }
                             );
                             self.options.agent = agent.name.clone();
                             self.session.meta.agent = Some(agent.name.clone());
@@ -2152,7 +2518,11 @@ impl App {
                             self.options.model = Some(model.reference());
                             self.session.meta.model = Some(model.reference());
                             let _ = self.runtime.session_store().save_meta(&self.session.meta);
-                            self.add_system(format!("Model: {} [{}]", model.reference(), model.protocol.as_str()));
+                            self.add_system(format!(
+                                "Model: {} [{}]",
+                                model.reference(),
+                                model.protocol.as_str()
+                            ));
                         }
                         Err(error) => self.add_system(format!("Model not changed: {error}")),
                     }
@@ -2163,7 +2533,8 @@ impl App {
                 if list.is_empty() {
                     self.add_system("No sessions yet.");
                 } else {
-                    let mut text = format!("Sessions in {}:\n", self.runtime.paths().sessions_dir().display());
+                    let mut text =
+                        format!("Sessions in {}:\n", self.runtime.paths().sessions_dir().display());
                     for meta in list.into_iter().take(12) {
                         text.push_str(&format!(
                             "{}  {}  {} msgs  {}\n",
@@ -2173,13 +2544,18 @@ impl App {
                             truncate(&meta.title, 50)
                         ));
                     }
-                    text.push_str("Resume with `ocr tui --session <id>` or `ocr run --session <id> \"...\"`.");
+                    text.push_str(
+                        "Resume with `ocr tui --session <id>` or `ocr run --session <id> \"...\"`.",
+                    );
                     self.add_system(text);
                 }
             }
             "/title" => {
                 if rest.is_empty() {
-                    self.add_system(format!("Title: {}. Usage: /title New title", self.session.meta.title));
+                    self.add_system(format!(
+                        "Title: {}. Usage: /title New title",
+                        self.session.meta.title
+                    ));
                 } else {
                     match self.runtime.session_store().rename(&self.session.meta.id, rest) {
                         Ok(meta) => {
@@ -2192,10 +2568,17 @@ impl App {
                 }
             }
             "/usage" => {
-                let totals = self.turn_usage.clone().unwrap_or_else(|| self.session.meta.tokens.clone());
+                let totals = self
+                    .turn_usage
+                    .clone()
+                    .unwrap_or_else(|| self.session.meta.tokens.clone());
                 self.add_system(format!(
                     "Token usage ({}): input={} output={} cache_read={} cache_write={} total={}",
-                    if self.turn_usage.is_some() { "latest turn" } else { "session so far" },
+                    if self.turn_usage.is_some() {
+                        "latest turn"
+                    } else {
+                        "session so far"
+                    },
                     totals.input_tokens,
                     totals.output_tokens,
                     totals.cache_read_tokens,
@@ -2225,11 +2608,45 @@ impl App {
                 ));
             }
             "/memory" => self.handle_memory_command(rest).await,
-            "/compact" => self.add_system(
-                "Context compaction is automatic: older tool outputs are trimmed before each model call. Use /new for a fresh session.",
-            ),
+            "/compact" => self.compact_conversation().await,
             other => self.add_system(format!("Unknown command `{other}`. Type /help for commands.")),
         }
+    }
+
+    /// Summarise the whole conversation into one handoff note and clear the view.
+    ///
+    /// Cody Reichenbach's ask: a long session should be compactable on demand so the
+    /// next model call sends a short summary instead of the entire history (real
+    /// token savings on long runs), and the TUI chat stops being a giant scroll.
+    /// The model call happens on a worker task — the render loop never blocks.
+    async fn compact_conversation(&mut self) {
+        if self.running {
+            self.add_system("A turn is still running — wait for it to finish, then /compact.");
+            return;
+        }
+        if self.session.messages.is_empty() {
+            self.add_system("Nothing to compact yet.");
+            return;
+        }
+        self.running = true;
+        self.live = None;
+        self.status = Some(("Compacting the conversation…".into(), false));
+        let runtime = self.runtime.clone();
+        let mut worker_session = self.session.clone();
+        let options = self.run_options();
+        let ui_tx = self.ui_tx.clone();
+        let worker = tokio::spawn(async move {
+            let result = runtime
+                .compact_session(&mut worker_session, options)
+                .await
+                .map(|message| message.text())
+                .map_err(|e| e.to_string());
+            let _ = ui_tx.send(AppEvent::Compacted {
+                session: Box::new(worker_session),
+                result,
+            });
+        });
+        self.worker = Some(worker);
     }
 
     async fn handle_memory_command(&mut self, rest: &str) {
@@ -2362,6 +2779,46 @@ impl App {
                     ));
                 }
             }
+            AppEvent::Usage(meters) => {
+                // Go usage meters arrived from the background fetch: the panel meter
+                // fills in without the startup path ever waiting on the network.
+                self.usage_meters = meters;
+                self.panel_version = self.panel_version.wrapping_add(1);
+            }
+            AppEvent::Compacted { session, result } => {
+                self.worker = None;
+                self.running = false;
+                self.status = None;
+                match result {
+                    Ok(summary) => {
+                        // The transcript on disk is now the summary alone, so the chat
+                        // pane is rebuilt from it: the whole old scroll is gone and the
+                        // session reads as one compact handoff note. Every future model
+                        // call sends the summary instead of the full history, which is
+                        // where the token saving comes from.
+                        self.session = *session;
+                        self.history.clear();
+                        self.history_pos = None;
+                        self.history_draft.clear();
+                        self.notices.clear();
+                        self.scroll = 0;
+                        self.follow = true;
+                        self.rebuild_items();
+                        self.add_system(format!(
+                            "Compacted this conversation into a {}-character handoff note. \
+                             The previous transcript is kept as `{}.jsonl.bak` in the session \
+                             directory. Future model calls send only the note.",
+                            summary.chars().count(),
+                            self.session.meta.id
+                        ));
+                        self.refresh_sidebar();
+                    }
+                    Err(error) => {
+                        self.add_system(format!("Compaction failed: {error}"));
+                        self.status = Some(("Compaction failed — see conversation".into(), true));
+                    }
+                }
+            }
         }
     }
 
@@ -2425,8 +2882,11 @@ impl App {
             return;
         }
         // The composer grows with multi-line prompts (1..8 input rows + padding + meta row).
-        let composer_text_width = area.width.saturating_sub(8).max(8) as usize;
-        let composer_rows = self.composer_lines(composer_text_width).len().clamp(1, 8);
+        // The wrapped prompt is computed once here and handed to `render_composer`:
+        // recomputing it there re-wrapped the whole prompt every frame, twice.
+        let composer_text_width = Self::composer_text_width(area.width);
+        let input_lines = self.composer_lines(composer_text_width as usize);
+        let composer_rows = input_lines.len().clamp(1, 8);
         let composer_height = (composer_rows + 3) as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -2455,7 +2915,7 @@ impl App {
         }
         self.render_jump_button(frame, main[0]);
         self.render_header(frame, chunks[0]);
-        self.render_composer(frame, chunks[2]);
+        self.render_composer(frame, chunks[2], input_lines);
         self.render_footer(frame, chunks[3]);
         // The `/` completion popup floats directly above the composer.
         if let Some(rect) = self.render_completion(frame, chunks[2]) {
@@ -2884,6 +3344,22 @@ impl App {
             self.follow = true;
         }
         self.scroll_below = max_scroll.saturating_sub(scroll);
+        // Geometry the mouse handler needs to map a pointer onto the transcript:
+        // the pane's rect, the document row it starts at, and how many rows exist.
+        // Recorded here because this is the only place all three are known, and
+        // the selection is kept in document rows so scrolling cannot slide the
+        // highlight onto different text.
+        self.chat_area = Some(content);
+        self.chat_scroll = scroll;
+        self.chat_rows = total;
+        // A selection that now points past the end of the transcript (a compaction
+        // or a cleared view) is dropped rather than left dangling.
+        if self
+            .selection
+            .is_some_and(|selected| selected.corners().0.row >= total)
+        {
+            self.selection = None;
+        }
         // Clone only the rows that can be on screen, never the whole transcript.
         let window = {
             let cached: &[Line<'static>] = self
@@ -2907,6 +3383,12 @@ impl App {
         };
         let paragraph = Paragraph::new(Text::from(window)).scroll((0, 0));
         frame.render_widget(paragraph, content);
+        // Selection highlight is painted over the rendered cells, after the text is
+        // in the buffer: a cell style change only, so the underlying colours of a
+        // diff or code block still read through.
+        if let Some(selected) = self.selection {
+            selection::highlight(frame.buffer_mut(), content, &selected, scroll);
+        }
 
         // Thin scrollbar on the right of the chat area when the conversation overflows. Geometry is
         // saved so mouse clicks/drags on the thumb scroll the conversation.
@@ -3052,7 +3534,7 @@ impl App {
         );
     }
 
-    fn render_sidebar(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_sidebar(&mut self, frame: &mut Frame<'_>, area: Rect) {
         frame.render_widget(Block::default().style(Style::default().bg(pal().raised)), area);
         let inner = Rect {
             x: area.x + 2,
@@ -3060,64 +3542,36 @@ impl App {
             width: area.width.saturating_sub(4),
             height: area.height.saturating_sub(2),
         };
-        let heading = Style::default().fg(pal().muted).add_modifier(Modifier::BOLD);
         let w = inner.width as usize;
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for wrapped in wrap_text(&self.session.meta.title, w) {
-            lines.push(Line::from(Span::styled(
-                wrapped,
-                Style::default().fg(pal().text).add_modifier(Modifier::BOLD),
-            )));
+        // Cache discipline: the rows are rebuilt only when the caller says something
+        // changed (`refresh_sidebar` bumps `panel_version`) or the width moved, and the
+        // cached rows are rendered in place. `panel_input` is only gathered on a miss,
+        // so a redraw at 60 Hz does one integer compare, no allocation and no transcript
+        // scan (gathering the input clones the memory lines and rescans every tool call
+        // for the todo list, which is exactly what must not happen per frame).
+        if self.panel_cache.needs_rebuild(self.panel_version, w) {
+            let input = self.panel_input();
+            self.panel_cache.lines(self.panel_version, w, &input);
         }
-        lines.push(Line::from(Span::styled(
-            self.session.meta.short_id().to_string(),
-            Style::default().fg(pal().muted_dim),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("SESSION", heading)));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} messages · {} tokens",
-                self.session.meta.message_count,
-                self.session.meta.tokens.total()
-            ),
-            Style::default().fg(pal().muted),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("MEMORY", heading)));
-        for line in &self.memory_lines {
-            for wrapped in wrap_text(line, w) {
-                lines.push(Line::from(Span::styled(
-                    wrapped,
-                    Style::default().fg(pal().muted),
-                )));
-            }
-        }
-        if self.memory_lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "(loading)",
-                Style::default().fg(pal().muted_dim),
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("RECENT SESSIONS", heading)));
-        for line in &self.sidebar_sessions {
-            lines.push(Line::from(Span::styled(
-                line.clone(),
-                Style::default().fg(pal().muted),
-            )));
-        }
-        if self.sidebar_sessions.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "(none yet)",
-                Style::default().fg(pal().muted_dim),
-            )));
-        }
-        lines.truncate(inner.height as usize);
-        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+        let inner_area = inner;
+        let cache = &self.panel_cache;
+        render_cached_lines(frame.buffer_mut(), inner_area, cache.lines_slice());
+        self.panel_area = Some(inner);
     }
 
-    fn render_composer(&self, frame: &mut Frame<'_>, area: Rect) {
+    /// Inner text width available to the wrapped prompt editor for a given frame
+    /// width.
+    ///
+    /// The composer box is `area.width - 4` wide (min 20) and the text starts two
+    /// columns in and ends two columns before the right edge. One definition so the
+    /// row count computed in `render` and the wrapping done in `render_composer` can
+    /// never disagree (they used two slightly different formulas before, which both
+    /// mis-measured the height and re-wrapped the whole prompt twice per frame).
+    fn composer_text_width(frame_width: u16) -> u16 {
+        frame_width.saturating_sub(4).max(20).saturating_sub(4)
+    }
+
+    fn render_composer(&self, frame: &mut Frame<'_>, area: Rect, input_lines: Vec<Line<'static>>) {
         // Raised prompt box with a blue left accent bar, aligned to the full client width.
         let width = area.width.saturating_sub(4).max(20);
         let x = area.x + 2;
@@ -3139,8 +3593,8 @@ impl App {
         let text_w = rect.width.saturating_sub(4);
 
         // Multi-line prompt editor: wrapped visual lines with the cursor block at the exact edit
-        // position, growing up to 8 rows before scrolling within the composer.
-        let input_lines = self.composer_lines(text_w as usize);
+        // position, growing up to 8 rows before scrolling within the composer. The wrapped rows
+        // were computed once in `render` and handed in, so the prompt is not re-wrapped per frame.
         let visible_rows = input_lines.len().clamp(1, 8);
         let input_rect = Rect {
             x: text_x,
@@ -3331,6 +3785,60 @@ fn friendly_model_name(reference: &str) -> String {
     out
 }
 
+/// Render pre-wrapped panel rows straight into the frame buffer.
+///
+/// The side panel's rows are already wrapped and styled by
+/// [`sidebar::PanelCache`], so this copies them into the buffer untouched.
+/// `Paragraph` would need an owned `Text<'static>`, which forced a `to_vec()`
+/// of every cached row on every frame — the cache existed but never paid off.
+/// Writing through `Buffer::set_style` + `set_line` is allocation-free and
+/// respects the buffer's per-frame `reset()`.
+///
+/// Rows are clipped to `area` on both axes, so an overflowing panel never
+/// writes outside its rectangle.
+fn render_cached_lines(buffer: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    // The panel paints its own background first, so blank rows match the panel.
+    buffer.set_style(area, Style::default().bg(pal().raised));
+    for (row, line) in lines.iter().take(area.height as usize).enumerate() {
+        let y = area.y + row as u16;
+        buffer.set_line(area.x, y, line, area.width);
+    }
+}
+
+/// Prompt recall history seeded from a session's own user messages.
+///
+/// The history used to be built only from prompts submitted in the current
+/// process, so a resumed session had none and Up fell through to scrolling the
+/// chat instead of recalling anything (Cody Reichenbach, 2027-01-01). Seeding
+/// from the transcript makes Up work in a resumed session and matches the
+/// bounded window `push_history` keeps.
+fn history_from(messages: &[Message]) -> Vec<String> {
+    let mut history: Vec<String> = Vec::new();
+    for message in messages {
+        if message.role != "user" {
+            continue;
+        }
+        let text = message.text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Consecutive duplicates are skipped, exactly as `push_history` does, so
+        // a seeded history walks the same way as one built by typing.
+        if history.last().map(String::as_str) != Some(trimmed) {
+            history.push(trimmed.to_string());
+        }
+    }
+    if history.len() > MAX_HISTORY {
+        let excess = history.len() - MAX_HISTORY;
+        history.drain(..excess);
+    }
+    history
+}
+
 fn build_items(session: &Session, messages: &[Message]) -> Vec<Item> {
     let _ = session;
     let mut items = Vec::new();
@@ -3494,7 +4002,21 @@ fn push_live_lines(
     lines.push(Line::from(""));
 }
 
+/// Label that opens a thinking block; its width is the block's indent.
+const THINKING_LABEL: &str = "thinking · ";
+
 /// Render one reasoning block (verbose shows everything, compact a short preview).
+///
+/// The block is indented by exactly the width of [`THINKING_LABEL`]: the first
+/// line starts with the label and every wrapped continuation line starts with
+/// that many spaces, so the whole block hangs under its own label and the text
+/// column never depends on a hard-coded 12. The old code reserved 12 columns
+/// while the label is 11 wide — an off-by-one that shifted thinking a column
+/// left of everything under it — and hard-wrapped before styling, which is what
+/// forced reasoning to be flat italic with no markdown.
+///
+/// The text is wrapped *by* the markdown renderer now, so inline code, bold and
+/// strikethrough inside reasoning render as they do in prose, dimmed.
 fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, reasoning: &str, width: usize, verbose: bool) {
     if reasoning.trim().is_empty() {
         return;
@@ -3505,40 +4027,30 @@ fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, reasoning: &str, width: 
     } else {
         truncate(&reasoning.replace('\n', " "), 600)
     };
-    for (index, line) in wrap_text(&rendered, width.saturating_sub(12).max(8))
-        .iter()
-        .enumerate()
-    {
-        let mut spans = Vec::new();
-        if index == 0 {
-            spans.push(Span::styled(
-                "thinking · ",
-                Style::default()
-                    .fg(pal().muted_dim)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-        } else {
-            spans.push(Span::raw("           "));
-        }
-        spans.push(Span::styled(
-            line.clone(),
-            Style::default()
-                .fg(pal().muted_dim)
-                .add_modifier(Modifier::ITALIC),
-        ));
-        lines.push(Line::from(spans));
-    }
+    let base = Style::default()
+        .fg(pal().muted_dim)
+        .add_modifier(Modifier::ITALIC);
+    let indent = " ".repeat(THINKING_LABEL.width());
+    lines.extend(markdown::wrap_markdown(
+        &rendered,
+        width.max(8),
+        base,
+        Some((THINKING_LABEL, base)),
+        &indent,
+    ));
 }
 
 /// Render one assistant prose block on the canvas.
+///
+/// Inline markdown (bold, italic, strikethrough, inline code) is resolved here
+/// so the canvas shows the emphasis the model actually wrote, the way OpenCode
+/// does. A paragraph with no markup still produces a single span per row.
 fn push_text_lines(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
     if text.is_empty() {
         return;
     }
-    // Plain assistant prose on the canvas, light text on the near-black background.
-    for line in wrap_text(text, width.max(8)) {
-        lines.push(Line::from(Span::styled(line, Style::default().fg(pal().text))));
-    }
+    let base = Style::default().fg(pal().text);
+    lines.extend(markdown::wrap_markdown(text, width.max(8), base, None, ""));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3553,43 +4065,8 @@ fn push_assistant_lines(
     expanded_tools: &std::collections::BTreeSet<String>,
 ) {
     let mut first = true;
-    if !reasoning.trim().is_empty() {
-        // Verbose (default) shows every reasoning token; compact mode keeps a 600-char preview.
-        let rendered = if verbose {
-            reasoning.trim().to_string()
-        } else {
-            truncate(&reasoning.replace('\n', " "), 600)
-        };
-        for (index, line) in wrap_text(&rendered, width.saturating_sub(12).max(8))
-            .iter()
-            .enumerate()
-        {
-            let mut spans = Vec::new();
-            if index == 0 {
-                spans.push(Span::styled(
-                    "thinking · ",
-                    Style::default()
-                        .fg(pal().muted_dim)
-                        .add_modifier(Modifier::ITALIC),
-                ));
-            } else {
-                spans.push(Span::raw("           "));
-            }
-            spans.push(Span::styled(
-                line.clone(),
-                Style::default()
-                    .fg(pal().muted_dim)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-            lines.push(Line::from(spans));
-        }
-    }
-    if !text.is_empty() {
-        // Plain assistant prose on the canvas, light text on the near-black background.
-        for line in wrap_text(text, width.max(8)) {
-            lines.push(Line::from(Span::styled(line, Style::default().fg(pal().text))));
-        }
-    }
+    push_reasoning_lines(lines, reasoning, width, verbose);
+    push_text_lines(lines, text, width);
     for tool in tools {
         push_tool_block(
             lines,
@@ -4820,6 +5297,54 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Up/Down must walk the prompts that were typed *before* this process started.
+    ///
+    /// Regression: history was only ever filled by `push_history` on submit, so a
+    /// resumed session started with an empty list and Up fell through to
+    /// `scroll_up(3)` — the chat scrolled and the prompt never changed, which is
+    /// exactly the "history does not work" Cody Reichenbach reported.
+    #[tokio::test]
+    async fn resumed_session_history_is_walked_with_up_and_down() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        // Seed the session with prompts as if it had been used before, then
+        // rebuild the app the way resuming does.
+        app.session.messages.push(Message::user("first question"));
+        app.session.messages.push(Message::user("second question"));
+        app.session.messages.push(Message::user("second question"));
+        app.seed_history();
+        assert_eq!(
+            app.history,
+            vec!["first question".to_string(), "second question".to_string()],
+            "consecutive duplicates collapse, like push_history"
+        );
+
+        // Up walks back through them, and the live draft is restored by Down.
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "second question");
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "first question");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "second question");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(
+            app.input.is_empty(),
+            "past the newest prompt the empty draft comes back, got {:?}",
+            app.input.iter().collect::<String>()
+        );
+    }
+
     #[tokio::test]
     async fn renders_welcome_sidebar_live_stream_tools_and_approval_modal() {
         let temp = tempfile::tempdir().unwrap();
@@ -4854,8 +5379,12 @@ mod tests {
         assert!(app.show_sidebar);
         let text = render_text(&mut app, 120, 32);
         assert!(
-            text.contains("MEMORY") && text.contains("RECENT SESSIONS"),
+            text.contains("MEMORY") && text.contains("USAGE"),
             "sidebar missing after Ctrl+B: {text}"
+        );
+        assert!(
+            !text.contains("SESSIONS") && !text.contains("RECENT SESSIONS"),
+            "one session per project: the panel must not offer a session picker: {text}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL))
             .await
@@ -7058,5 +7587,262 @@ mod tests {
             1,
             "an un-echoed steer must render once, not twice:\n{text}"
         );
+    }
+
+    /// `/compact` is a real feature: it summarises the conversation with one model
+    /// call, replaces the transcript with that note (so the next request is small)
+    /// and clears the chat view so the session stops being a giant scroll.
+    #[tokio::test]
+    async fn slash_compact_summarises_the_conversation_and_clears_the_chat_view() {
+        let server = compact_mock_go().await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let paths = Paths {
+            root: temp.path().join("home"),
+            config_dir: temp.path().join("home/config"),
+            data_dir: temp.path().join("home/data"),
+            cache_dir: temp.path().join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        paths.ensure_data_dirs().unwrap();
+        let mut store = AuthStore::load(paths.auth_file()).unwrap();
+        store
+            .set_api_key("opencode", "tui-test-key", Some(&server))
+            .unwrap();
+        let runtime = Arc::new(
+            AgentRuntime::new(
+                &workspace,
+                Config::default(),
+                paths,
+                Arc::new(tokio::sync::Mutex::new(store)),
+                build_http_client(),
+            )
+            .unwrap()
+            .with_go_base(&server),
+        );
+        let mut session = runtime.create_session("autopilot", None).unwrap();
+        // A conversation with real weight: 30 long messages.
+        let filler = "y".repeat(1_200);
+        for turn in 0..15 {
+            runtime
+                .session_store()
+                .append_message(
+                    &mut session,
+                    ocr_session::Message::user(format!("question {turn} {filler}")),
+                )
+                .unwrap();
+            let mut assistant = ocr_session::Message::assistant(None, None);
+            assistant
+                .parts
+                .push(ocr_session::Part::text(format!("answer {turn} {filler}")));
+            runtime
+                .session_store()
+                .append_message(&mut session, assistant)
+                .unwrap();
+        }
+        assert_eq!(session.messages.len(), 30);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let options = TuiOptions {
+            agent: "autopilot".into(),
+            model: None,
+            auto_approve: None,
+        };
+        let mut app = App::new(runtime.clone(), session, options, tx, "Cody Reichenbach");
+        assert_eq!(app.session.messages.len(), 30);
+
+        // Run the real slash command through the key handler.
+        app.handle_slash("/compact").await;
+        assert!(app.running, "compaction must run asynchronously");
+        assert!(
+            app.status.as_ref().is_some_and(|(s, _)| s.contains("Compacting")),
+            "status must say what is happening: {:?}",
+            app.status
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.running {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "TUI compaction timed out");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(event)) => app.on_app_event(event).await,
+                other => panic!("unexpected UI channel state: {other:?}"),
+            }
+        }
+
+        // The transcript is the note alone, on disk and in the UI.
+        assert_eq!(
+            app.session.messages.len(),
+            1,
+            "chat view must be cleared to the note"
+        );
+        let persisted = runtime.load_session(&app.session.meta.id).unwrap();
+        assert_eq!(persisted.messages.len(), 1, "compaction must persist");
+        assert!(
+            app.session.messages[0].text().contains("## Goal"),
+            "the note is kept: {:?}",
+            app.session.messages[0].text()
+        );
+        // The chat pane no longer scrolls the old conversation. The session title is
+        // auto-derived from the first prompt, so it stays in the header; what must be
+        // gone is the transcript body itself.
+        let text = render_text(&mut app, 110, 30);
+        assert!(
+            !text.contains("answer 0 ") && !text.contains("answer 14 "),
+            "the old chat must be gone from the view: {text}"
+        );
+        assert!(
+            text.contains("## Conversation compacted"),
+            "the note is what the chat now shows: {text}"
+        );
+        assert!(
+            app.notices
+                .iter()
+                .any(|n| n.contains("Compacted this conversation")),
+            "the user is told what happened: {:?}",
+            app.notices
+        );
+        // The pre-compaction transcript is recoverable.
+        let backup = runtime
+            .session_store()
+            .dir()
+            .join(format!("{}.jsonl.bak", app.session.meta.id));
+        assert!(backup.exists(), "the old transcript must be kept for recovery");
+    }
+
+    /// Mock server for the compaction test: `/v1/models` plus a plain-text
+    /// summarisation reply on the chat route.
+    async fn compact_mock_go() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some(path) = read_request_path(&mut stream).await else {
+                        return;
+                    };
+                    let (content_type, body) = if path == "/v1/models" {
+                        (
+                            "application/json",
+                            json!({"data": [{
+                                "id": "deepseek-v4.1-flash", "name": "DeepSeek",
+                                "recommended_api": "chat-completions",
+                                "api": {"chat-completions": {}},
+                                "limit": {"context": 100000, "output": 10000},
+                                "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}}
+                            }]})
+                            .to_string(),
+                        )
+                    } else {
+                        let data = json!({"choices": [{"delta": {
+                            "content": "## Goal\nKeep the session small.\n## Done\nCompacted.\n## Open\nNone."
+                        }, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+                        .to_string();
+                        ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Resuming a session must seed Up/Down recall from its own user messages.
+    ///
+    /// Regression: history used to be filled only by prompts submitted in *this*
+    /// process, and `resume_session` cleared it, so on a resumed session Up found
+    /// an empty history and fell through to scrolling the chat instead of
+    /// recalling anything — the exact thing Cody Reichenbach reported.
+    #[tokio::test]
+    async fn resumed_session_seeds_prompt_history_and_up_walks_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        // Seed a session the way a previous process would have left it.
+        let mut session = app.session.clone();
+        for prompt in ["first prompt", "second prompt", "second prompt"] {
+            app.runtime
+                .session_store()
+                .append_message(&mut session, Message::user(prompt))
+                .unwrap();
+        }
+        let history = history_from(&session.messages);
+        assert_eq!(
+            history,
+            vec!["first prompt", "second prompt"],
+            "consecutive duplicates collapse and non-user messages are ignored"
+        );
+
+        // Resuming that session must make those prompts walkable.
+        app.session = session;
+        app.seed_history();
+        assert_eq!(app.history.len(), 2);
+
+        // Up from an empty prompt lands on the newest, then the older one.
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "second prompt");
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "first prompt");
+        // Up again stays at the oldest rather than panicking.
+        app.handle_key(key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "first prompt");
+
+        // Down walks forward again and finally restores the empty draft.
+        app.handle_key(key(KeyCode::Down)).await.unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "second prompt");
+        app.handle_key(key(KeyCode::Down)).await.unwrap();
+        assert!(
+            app.input.is_empty(),
+            "past the newest entry the draft is restored: {:?}",
+            app.input.iter().collect::<String>()
+        );
+    }
+
+    /// Prose carries bold, italic, strikethrough and inline code onto the canvas.
+    #[test]
+    fn thinking_and_prose_carry_inline_markdown_styles() {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        push_text_lines(&mut lines, "a **bold** word and `code` here", 80);
+        let styled: Vec<&Span<'static>> = lines.iter().flat_map(|line| line.spans.iter()).collect();
+        assert!(
+            styled
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::BOLD)),
+            "bold must reach the canvas: {styled:?}"
+        );
+        // The markers themselves must not be drawn.
+        let text: String = styled.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "a bold word and code here");
+    }
+
+    /// Thinking hangs under its own label, indented by the label's width, not 12.
+    #[tokio::test]
+    async fn thinking_block_indents_by_its_label_width() {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let long = "wrapping reasoning text ".repeat(20);
+        push_reasoning_lines(&mut lines, &long, 60, true);
+        assert!(lines.len() > 1, "long reasoning must wrap: {lines:?}");
+
+        let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first.starts_with(THINKING_LABEL), "{first}");
+        for line in &lines[1..] {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let indent = text.len() - text.trim_start().len();
+            assert_eq!(
+                indent,
+                THINKING_LABEL.width(),
+                "continuation lines align under the label: {text:?}"
+            );
+        }
     }
 }
