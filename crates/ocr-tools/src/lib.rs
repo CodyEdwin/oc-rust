@@ -281,13 +281,55 @@ pub fn resolve_in_workspace(workspace: &Path, raw: &str) -> Result<PathBuf, Tool
     resolve_path(workspace, raw, false)
 }
 
+/// Resolve `raw` for a call that names its path explicitly.
+///
+/// The workspace boundary is a guard against *accidental* escapes (a relative
+/// `../..` traversal or a symlink planted inside the project), not a wall
+/// against a path Cody Reichenbach named himself. An absolute path — or `~/…` —
+/// therefore resolves for every tool, read and write alike; only relative paths
+/// that climb out of the workspace are refused
+/// (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+pub fn resolve_explicit(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    resolve_path(workspace, &expand_tilde(raw), true)
+}
+
+/// True when `raw` names its location outright (absolute or `~/…`) instead of
+/// being resolved relative to the workspace.
+pub fn names_its_own_location(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.starts_with('/') || raw == "~" || raw.starts_with("~/")
+}
+
+/// Expand a leading `~` or `~/` against `$HOME`; other paths pass through.
+pub fn expand_tilde(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let rest = match trimmed.strip_prefix('~') {
+        Some(rest) => rest,
+        None => return trimmed.to_string(),
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return trimmed.to_string();
+    }
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => {
+            let home = home.trim_end_matches('/');
+            if rest.is_empty() {
+                home.to_string()
+            } else {
+                format!("{home}{rest}")
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Resolve `raw` for a mutating tool (`write`/`edit`).
 ///
-/// Cody allows the agent to write **outside** the workspace, so unlike reads
-/// this does not require the result to stay under `workspace`. The permission
-/// layer still gates the tool call itself (`ask`/`deny`/`allow`).
+/// Writes may name any location: an absolute path, `~/…`, or an explicit
+/// relative traversal. The permission layer still gates the tool call itself
+/// (`ask`/`deny`/`allow`).
 pub fn resolve_for_write(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
-    resolve_path(workspace, raw, true)
+    resolve_path(workspace, &expand_tilde(raw), true)
 }
 
 /// Shared path resolution; `allow_outside` relaxes the workspace containment check.
@@ -427,5 +469,55 @@ mod tests {
         // In-workspace writes still resolve normally.
         let inside = resolve_for_write(&workspace, "src/main.rs").unwrap();
         assert!(inside.starts_with(std::fs::canonicalize(&workspace).unwrap()));
+    }
+
+    /// One law for all five tools: a path Cody Reichenbach names himself (absolute
+    /// or `~/…`) is honoured by `read`/`glob`/`grep`/`list` just as it already was
+    /// by `write`/`edit`, while a relative traversal out of the workspace is still
+    /// refused (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+    #[test]
+    fn explicitly_named_outside_paths_resolve_uniformly_for_every_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("ocr_issues.md");
+        std::fs::write(&target, "# issues\n").unwrap();
+        let absolute = target.to_str().unwrap();
+
+        // Explicit absolute path: read side and write side agree.
+        assert_eq!(
+            resolve_explicit(&workspace, absolute).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+        assert_eq!(
+            resolve_for_write(&workspace, absolute).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+        assert!(names_its_own_location(absolute));
+        assert!(names_its_own_location("~/ocr_issues.md"));
+        assert!(!names_its_own_location("src/main.rs"));
+        assert!(!names_its_own_location("../elsewhere/ocr_issues.md"));
+
+        // A relative climb out of the workspace is still refused by the read side.
+        let denied = resolve_in_workspace(&workspace, "../elsewhere/ocr_issues.md")
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("outside the workspace"), "{denied}");
+    }
+
+    /// `~/path` expands against `$HOME` so a nudge like `~/ocr_issues.md` works.
+    #[test]
+    fn tilde_paths_expand_against_home() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(!home.is_empty(), "test environment must have HOME set");
+        let expanded = expand_tilde("~/ocr_issues.md");
+        assert_eq!(expanded, format!("{}/ocr_issues.md", home.trim_end_matches('/')));
+        // A bare `~` is the home directory itself.
+        assert_eq!(expand_tilde("~"), home.trim_end_matches('/'));
+        // `~user` style paths and plain paths are left untouched.
+        assert_eq!(expand_tilde("~other/x"), "~other/x");
+        assert_eq!(expand_tilde("src/main.rs"), "src/main.rs");
     }
 }

@@ -653,3 +653,81 @@ async fn issue_tool_reports_lists_updates_and_persists_across_sessions() {
     let body = fs::read_to_string(&persisted).unwrap();
     assert!(body.contains("oc_0001"), "{body}");
 }
+
+/// The five file tools must agree about the workspace boundary: a path Cody
+/// Reichenbach names outright (absolute or `~/…`) resolves for `read`, `grep`
+/// and `glob` just as it already did for `write`/`edit`, so a session can read
+/// back `~/ocr_issues.md` with the normal tools instead of a shell heredoc.
+/// A relative climb out of the workspace is still refused everywhere.
+#[tokio::test]
+async fn read_grep_and_glob_accept_an_explicit_outside_path() {
+    let h = Harness::new();
+    let permissions = PermissionConfig::with_defaults();
+    let approver = AutoApprover;
+    let ctx = h.ctx(&permissions, true, &approver);
+
+    // A file outside the workspace, named by absolute path (like ~/ocr_issues.md).
+    let outside_dir = h.workspace.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("ocr_issues.md");
+    fs::write(&outside, "# issues\n\n## the read side refused this\n").unwrap();
+    let absolute = outside.to_str().unwrap().to_string();
+
+    let read = h
+        .registry
+        .execute("read", json!({"path": absolute}), &ctx)
+        .await
+        .unwrap_or_else(|e| panic!("read of an explicit absolute path must work: {e}"));
+    assert!(
+        read.contains("the read side refused this"),
+        "read returned: {read}"
+    );
+
+    let grep = h
+        .registry
+        .execute("grep", json!({"pattern": "read side", "path": absolute}), &ctx)
+        .await
+        .unwrap_or_else(|e| panic!("grep on an explicit absolute path must work: {e}"));
+    assert!(grep.contains("read side"), "grep returned: {grep}");
+
+    let glob = h
+        .registry
+        .execute(
+            "glob",
+            json!({"pattern": "ocr_issues.md", "path": absolute}),
+            &ctx,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("glob on an explicit absolute path must work: {e}"));
+    assert!(glob.contains("ocr_issues.md"), "glob returned: {glob}");
+
+    // The write side keeps behaving the same way, so the policy is uniform.
+    let written = h
+        .registry
+        .execute(
+            "write",
+            json!({"path": absolute, "content": "# issues\n\n## rewritten\n"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(written.contains("ocr_issues.md"), "write returned: {written}");
+    let reread = h
+        .registry
+        .execute("read", json!({"path": absolute}), &ctx)
+        .await
+        .unwrap();
+    assert!(reread.contains("## rewritten"), "reread returned: {reread}");
+
+    // A relative escalation out of the workspace is still refused.
+    let denied = h
+        .registry
+        .execute("read", json!({"path": "../elsewhere/ocr_issues.md"}), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        denied.contains("outside the workspace"),
+        "a relative climb must still be refused: {denied}"
+    );
+}

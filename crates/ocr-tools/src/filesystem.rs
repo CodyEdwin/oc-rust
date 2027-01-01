@@ -1,8 +1,8 @@
 //! Filesystem, search and todo tools.
 
 use crate::{
-    display_path, optional_str, require_str, resolve_for_write, resolve_in_workspace, truncate_output, Tool,
-    ToolContext, ToolError, MAX_TOOL_OUTPUT_CHARS,
+    display_path, names_its_own_location, optional_str, require_str, resolve_explicit, resolve_for_write,
+    resolve_in_workspace, truncate_output, Tool, ToolContext, ToolError, MAX_TOOL_OUTPUT_CHARS,
 };
 use async_trait::async_trait;
 use globset::{Glob, GlobMatcher};
@@ -24,6 +24,22 @@ fn path_target(args: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or(".")
         .to_string()
+}
+
+/// Resolve a read-side path for `read`, `glob`, `grep` and `list`.
+///
+/// One policy for all five tools: a path that names its own location (absolute
+/// or `~/…`) is honoured because Cody Reichenbach named it himself, so a session
+/// can read back `~/ocr_issues.md` with the normal tools instead of a shell
+/// heredoc; anything resolved *relative* to the workspace must still stay inside
+/// it, so an accidental `../..` traversal or a planted symlink cannot escape.
+/// The permission layer still gates every call.
+fn resolve_read(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    if names_its_own_location(raw) {
+        resolve_explicit(workspace, raw)
+    } else {
+        resolve_in_workspace(workspace, raw)
+    }
 }
 
 /// Skip dependency/build control directories during recursive walks.
@@ -64,13 +80,13 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &'static str {
-        "Read a UTF-8 text file inside the workspace. Returns line-numbered content. Use offset (1-based line) and limit (default 2000) for large files."
+        "Read a UTF-8 text file. Returns line-numbered content. Relative paths resolve inside the workspace; an absolute path or `~/...` is honoured as named, so a file outside the workspace can be read too. Use offset (1-based line) and limit (default 2000) for large files."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path relative to the workspace or absolute inside it."},
+                "path": {"type": "string", "description": "File path relative to the workspace, or an absolute/`~/...` path outside it."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to read (1-based)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LIMIT, "description": "Maximum lines to return."}
             },
@@ -86,7 +102,7 @@ impl Tool for ReadTool {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext<'_>) -> Result<String, ToolError> {
         let raw = require_str(&args, "path")?;
-        let path = resolve_in_workspace(ctx.workspace, raw)?;
+        let path = resolve_read(ctx.workspace, raw)?;
         if path.is_dir() {
             return Err(ToolError::Invalid(format!(
                 "`{raw}` is a directory; use the list tool"
@@ -286,7 +302,7 @@ impl Tool for GlobTool {
         "glob"
     }
     fn description(&self) -> &'static str {
-        "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.ts`) under the workspace or a subdirectory. Results are newest first, capped at 100."
+        "Find files matching a glob pattern (e.g. `**/*.rs`, `src/**/*.ts`) under the workspace or a subdirectory; an absolute path or `~/...` is honoured as named. Results are newest first, capped at 100."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -308,7 +324,7 @@ impl Tool for GlobTool {
     async fn execute(&self, args: Value, ctx: &ToolContext<'_>) -> Result<String, ToolError> {
         let pattern = require_str(&args, "pattern")?;
         let matcher = compile_glob(pattern)?;
-        let root = resolve_in_workspace(ctx.workspace, optional_str(&args, "path").unwrap_or("."))?;
+        let root = resolve_read(ctx.workspace, optional_str(&args, "path").unwrap_or("."))?;
         if !root.exists() {
             return Err(ToolError::Invalid(format!(
                 "search path does not exist: `{}`",
@@ -370,7 +386,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search workspace files with a regular expression. Optional `include` glob filters filenames (e.g. `*.rs`). Returns path:line: text, capped at `limit` matches."
+        "Search files with a regular expression. Optional `include` glob filters filenames (e.g. `*.rs`). The search root is the workspace by default; an absolute path or `~/...` is honoured as named. Returns path:line: text, capped at `limit` matches."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -401,7 +417,7 @@ impl Tool for GrepTool {
             Some(glob) => Some(compile_glob(glob)?),
             None => None,
         };
-        let root = resolve_in_workspace(ctx.workspace, optional_str(&args, "path").unwrap_or("."))?;
+        let root = resolve_read(ctx.workspace, optional_str(&args, "path").unwrap_or("."))?;
         if !root.exists() {
             return Err(ToolError::Invalid(format!(
                 "search path does not exist: `{}`",
@@ -482,7 +498,7 @@ impl Tool for ListTool {
         "list"
     }
     fn description(&self) -> &'static str {
-        "List entries in a workspace directory (directories end with `/`)."
+        "List entries in a directory (directories end with `/`). Defaults to the workspace; an absolute path or `~/...` is honoured as named."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -499,7 +515,7 @@ impl Tool for ListTool {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext<'_>) -> Result<String, ToolError> {
         let raw = optional_str(&args, "path").unwrap_or(".");
-        let path = resolve_in_workspace(ctx.workspace, raw)?;
+        let path = resolve_read(ctx.workspace, raw)?;
         if !path.exists() {
             return Err(ToolError::Invalid(format!("path does not exist: `{raw}`")));
         }
