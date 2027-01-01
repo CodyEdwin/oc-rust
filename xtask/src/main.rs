@@ -4,6 +4,8 @@
 //! - `cargo xtask build [--release] [--jobs N]`
 //! - `cargo xtask check` (fmt, clippy, tests, release build)
 //! - `cargo xtask bench-memory [--compare-opencode]` (idle TUI peak RSS)
+//! - `cargo xtask version [--verify | --bump minor|patch|major]` (see
+//!   `docs/versioning.md`; the single place version changes are made)
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -14,6 +16,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod version;
 
 /// Default RSS ceiling for the idle interactive TUI.
 const DEFAULT_TUI_LIMIT_MIB: f64 = 50.0;
@@ -35,6 +39,19 @@ enum Task {
         /// Limit parallel rustc jobs (keeps compile memory low).
         #[arg(long, default_value_t = 2)]
         jobs: usize,
+    },
+    /// Show, verify or bump the workspace version (see docs/versioning.md).
+    Version {
+        /// Cross-check every surface that must agree: Cargo.toml, the crate
+        /// manifests, Cargo.lock, CHANGELOG.md, the git tag and the built binary.
+        #[arg(long)]
+        verify: bool,
+        /// Write the next version into Cargo.toml and roll CHANGELOG.md.
+        #[arg(long, value_name = "major|minor|patch")]
+        bump: Option<String>,
+        /// Allow `--bump major` while the workspace is still 0.x.
+        #[arg(long)]
+        allow_major_zero: bool,
     },
     /// Run formatting check, clippy, tests and a release build.
     Check,
@@ -66,6 +83,23 @@ fn main() -> Result<()> {
             run_cargo(&args, Some(jobs))
         }
         Task::Check => check(),
+        Task::Version {
+            verify,
+            bump,
+            allow_major_zero,
+        } => {
+            let mode = if let Some(kind) = bump {
+                version::Mode::Bump {
+                    kind: version::Bump::parse(&kind)?,
+                    allow_major_zero,
+                }
+            } else if verify {
+                version::Mode::Verify
+            } else {
+                version::Mode::Show
+            };
+            version::run(mode)
+        }
         Task::BenchMemory {
             ocr,
             compare_opencode,
