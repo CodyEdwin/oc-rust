@@ -4975,6 +4975,64 @@ mod tests {
         }
     }
 
+    /// A gated Go mock whose first chat call parks on the gate and then fails with a
+    /// provider stream error, so a turn a nudge was steered into dies before any
+    /// step boundary can drain that nudge.
+    async fn mock_go_failing_turn() -> GatedGo {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streaming = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let streaming_task = streaming.clone();
+        let gate_task = gate.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let streaming = streaming_task.clone();
+                let gate = gate_task.clone();
+                tokio::spawn(async move {
+                    let Some(path) = read_request_path(&mut stream).await else {
+                        return;
+                    };
+                    let (content_type, body) = if path == "/v1/models" {
+                        (
+                            "application/json",
+                            json!({"data": [{
+                                "id": "deepseek-v4.1-flash", "name": "DeepSeek",
+                                "recommended_api": "chat-completions",
+                                "api": {"chat-completions": {}},
+                                "limit": {"context": 100000, "output": 10000},
+                                "capabilities": {"tools": {"supported": true},
+                                                 "reasoning": {"supported": false}}
+                            }]})
+                            .to_string(),
+                        )
+                    } else {
+                        // Tell the test the model call is in flight, then fail once
+                        // released: the turn errors before any step boundary.
+                        streaming.fetch_add(1, Ordering::SeqCst);
+                        let _ = gate.acquire().await;
+                        let data = json!({"error": {"message": "mock model exploded"}}).to_string();
+                        ("text/event-stream", format!("data: {data}\n\ndata: [DONE]\n\n"))
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        GatedGo {
+            url: format!("http://{addr}"),
+            streaming,
+            gate,
+        }
+    }
+
     /// Read one HTTP/1.1 request from `stream` and return its path once the body
     /// has been drained (the mocks ignore request bodies).
     async fn read_request_path(stream: &mut tokio::net::TcpStream) -> Option<String> {
@@ -6245,6 +6303,107 @@ mod tests {
             final_view.find("Create ui.txt").unwrap() < final_view.find("also add a README").unwrap(),
             "{final_view}"
         );
+        let _ = rx.try_recv();
+    }
+
+    /// A nudge steered into a turn that then FAILS must come back to Cody instead
+    /// of vanishing: the live panel is dropped with the turn, so the text is
+    /// restored to the prompt editor and announced. Regression for finding f1 of
+    /// run lc-20270101070620-644075 (the failure path used to discard it).
+    #[tokio::test]
+    async fn nudge_steered_into_a_failing_turn_is_restored_to_the_prompt() {
+        let server = mock_go_failing_turn().await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let app_paths = Paths {
+            root: temp.path().join("home"),
+            config_dir: temp.path().join("home/config"),
+            data_dir: temp.path().join("home/data"),
+            cache_dir: temp.path().join("home/cache"),
+            legacy_config_dir: None,
+            isolated: true,
+        };
+        app_paths.ensure_data_dirs().unwrap();
+        let mut store = AuthStore::load(app_paths.auth_file()).unwrap();
+        store
+            .set_api_key("opencode", "tui-test-key", Some(&server.url))
+            .unwrap();
+        let runtime = Arc::new(
+            AgentRuntime::new(
+                &workspace,
+                Config::default(),
+                app_paths,
+                Arc::new(tokio::sync::Mutex::new(store)),
+                build_http_client(),
+            )
+            .unwrap()
+            .with_go_base(&server.url),
+        );
+        let session = runtime.create_session("autopilot", None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let options = TuiOptions {
+            agent: "autopilot".into(),
+            model: None,
+            auto_approve: None,
+        };
+        let mut app = App::new(runtime, session, options, tx, "Cody Reichenbach");
+
+        // Start a turn; the first model call parks in the gated mock so the turn is
+        // genuinely streaming while the nudge is typed.
+        for ch in "Do the thing".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        assert!(app.running, "turn should have started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.streaming_permits() == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "first model call never started");
+            while let Ok(event) = rx.try_recv() {
+                app.on_app_event(event).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Type the nudge while the turn streams, so it is optimistically rendered in
+        // the live turn and accepted by the runtime inbox.
+        for ch in "also check the parser".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).await.unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        assert!(app.running, "steering must not cancel the turn");
+
+        // Let the model call fail: the turn errors before any step boundary drains
+        // the nudge, so the text must be handed back rather than dropped.
+        server.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.running {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "TUI turn timed out");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(event)) => app.on_app_event(event).await,
+                other => panic!("unexpected UI channel state: {other:?}"),
+            }
+        }
+
+        let draft: String = app.input.iter().collect();
+        assert!(
+            draft.contains("also check the parser"),
+            "a nudge whose turn failed must be restored to the prompt: {draft:?}"
+        );
+        let notices = render_text(&mut app, 110, 34);
+        assert!(
+            notices.contains("Unsent nudge returned to the prompt"),
+            "the recovery must be announced, not silent:\n{notices}"
+        );
+        assert!(
+            app.session
+                .messages
+                .iter()
+                .all(|m| !m.text().contains("also check the parser")),
+            "the failed turn must not persist the nudge as if it had been read"
+        );
+        assert!(!app.queued.iter().any(|q| q.contains("also check the parser")));
         let _ = rx.try_recv();
     }
 
