@@ -8,6 +8,18 @@ All notable changes to `ocr` are documented here. The format follows
 
 ### Fixed
 
+- **`lifecycle plan` can no longer delete recorded work.** `plan(replace=true, …)`
+  cleared both the task and criterion lists even when the call supplied no
+  replacement for them, so a run that re-recorded its brief lost eight tasks (six
+  already `done`) with only "Plan updated." as feedback. `replace=true` is now
+  refused, with the count of items it would drop, unless the same call passes the
+  replacement list; a genuine replacement replies `Replaced N existing item(s).`
+  The `lifecycle` tool help also spells out that criteria — not tasks — gate
+  `advance` out of Plan.
+- **The shell tool keeps output produced before a timeout.** Killing a command at
+  its timeout used to discard everything it had printed and report `(no output)`.
+  Both pipes are now drained while the child runs, so whatever it wrote before the
+  kill is returned under `command timed out after Ns`.
 - **TUI no longer closes on its own.** `run_tui` used to exit silently when
   crossterm's event stream ended (`None`) and propagate any terminal write error;
   draw errors are now logged and retried, a finished input stream keeps the
