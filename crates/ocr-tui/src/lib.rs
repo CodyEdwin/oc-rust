@@ -5662,6 +5662,63 @@ mod tests {
         );
     }
 
+    /// Up/Down must walk submitted prompts even when the prompt holds a
+    /// single-line draft the person has already started typing.
+    ///
+    /// Regression (Cody Reichenbach, 2027-01-01): with mouse capture on and a
+    /// one-line draft in the composer, Up scrolled the chat instead of recalling
+    /// the previous prompt, so history never changed for a normal draft. The
+    /// toast read "nothing happened". The routing now checks the first/last
+    /// cursor line and the history list, never whether the draft happens to be
+    /// empty, so a draft is stashed and restored around the walk.
+    #[tokio::test]
+    async fn up_walks_history_with_a_single_line_draft_in_the_composer() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        app.session.messages.push(Message::user("first prompt"));
+        app.session.messages.push(Message::user("second prompt"));
+        app.seed_history();
+
+        // A normal single-line draft, cursor sitting at the end of it.
+        app.insert_text("half typed thought");
+        assert!(!app.input.contains(&'\n'), "the draft is single line");
+
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "second prompt",
+            "Up recalls the newest prompt instead of scrolling the chat"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "first prompt");
+
+        // Down walks forward and finally restores the draft that was being typed.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input.iter().collect::<String>(), "second prompt");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "half typed thought",
+            "past the newest entry the draft in progress comes back"
+        );
+        assert_eq!(
+            app.scroll, app.last_max_scroll,
+            "walking history must not have scrolled the chat away"
+        );
+    }
+
     /// The composer's meta line (`Autopilot  Deepseek …  OpenCode`) must hang on its
     /// own row *below* the prompt text with one blank row in between.
     ///
