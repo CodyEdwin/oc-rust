@@ -809,3 +809,57 @@ async fn issue_list_summarises_many_issues_within_the_output_budget() {
         "limit is honoured: {limited}"
     );
 }
+
+/// The shell tool must give a Rust-only project a working `cargo`, and a POSIX
+/// `env` even when `$SHELL` ships a shadowing builtin (rsh prints the whole
+/// environment as ONE JSON line). (Cody Reichenbach's report, 2027-01-01,
+/// ~/ocr_issues.md.)
+#[tokio::test]
+async fn shell_tool_finds_cargo_and_gives_a_posix_env() {
+    let h = Harness::new();
+    let permissions = PermissionConfig::with_defaults();
+    let auto = AutoApprover;
+    let ctx = h.ctx(&permissions, true, &auto);
+
+    // `cargo` must resolve when the machine actually has a toolchain, which is
+    // the whole point: the project is Rust-only and the shell tool runs `<shell> -c`.
+    let cargo = h
+        .registry
+        .execute(
+            "shell",
+            json!({"command": "command -v cargo || echo NO_CARGO"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let has_toolchain = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".cargo/bin"))
+        .map(|dir| dir.is_dir())
+        .unwrap_or(false);
+    if has_toolchain {
+        assert!(
+            !cargo.contains("NO_CARGO"),
+            "cargo must resolve through the shell tool: {cargo}"
+        );
+    }
+
+    // `env` must print one KEY=value per line, not one JSON blob.
+    if std::path::Path::new("/usr/bin/env").exists() {
+        let env = h
+            .registry
+            .execute("shell", json!({"command": "env | wc -l"}), &ctx)
+            .await
+            .unwrap();
+        let lines: usize = env.lines().find_map(|l| l.trim().parse().ok()).unwrap_or(0);
+        assert!(lines > 1, "`env` must print one KEY=value per line: {env}");
+        let path = h
+            .registry
+            .execute("shell", json!({"command": "env | grep -c '^PATH='"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            path.lines().any(|l| l.trim() == "1"),
+            "`env | grep '^PATH='` must match over a non-zero stdin: {path}"
+        );
+    }
+}

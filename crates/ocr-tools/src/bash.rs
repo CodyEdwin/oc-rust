@@ -3,6 +3,7 @@
 use crate::{require_str, truncate_output, Tool, ToolContext, ToolError, MAX_TOOL_OUTPUT_CHARS};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -11,6 +12,76 @@ use tokio::process::Command;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Upper bound for command runtime in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// Toolchain bin dirs (relative to `$HOME`) prepended to the shell tool's PATH.
+///
+/// The shell tool runs `<shell> -c` without a login shell, so `~/.cargo/env` is
+/// never sourced and a Rust-only workspace could not run `cargo` at all
+/// (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+const TOOLCHAIN_BIN_DIRS: [&str; 2] = [".cargo/bin", ".local/bin"];
+
+/// PATH for shell tool commands.
+///
+/// The inherited PATH with the toolchain bin dirs that exist and are not already
+/// present prepended, so `cargo`, `rustup` and `~/.local/bin` tools resolve.
+pub fn toolchain_path() -> String {
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME");
+    toolchain_path_for(home.as_deref().map(Path::new), &inherited)
+}
+
+/// Pure core of [`toolchain_path`], split out so tests can pass a fake home.
+fn toolchain_path_for(home: Option<&Path>, inherited: &str) -> String {
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home {
+        for rel in TOOLCHAIN_BIN_DIRS {
+            let dir = home.join(rel);
+            if dir.is_dir() {
+                parts.push(dir);
+            }
+        }
+    }
+    let existing: Vec<PathBuf> = std::env::split_paths(inherited).collect();
+    // Never duplicate a dir that is already on the inherited PATH.
+    parts.retain(|dir| !existing.iter().any(|entry| entry == dir));
+    parts.extend(existing);
+    std::env::join_paths(parts)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| inherited.to_string())
+}
+
+/// Shell prologue prepended to every command.
+///
+/// Two divergences of the user's login shell are neutralised here instead of in
+/// every command Cody Reichenbach types:
+///
+/// 1. rsh ships an `env` builtin that prints the whole environment as ONE JSON
+///    line, shadowing `/usr/bin/env`; a POSIX `env` function restores
+///    one-`KEY=value`-per-line output for `env | grep`, `env | wc -l`, etc.
+/// 2. `~/.cargo/env` is never sourced by `<shell> -c` (see [`toolchain_path`]).
+fn shell_prologue(shell: &str) -> String {
+    let mut prologue = String::new();
+    if posix_like_shell(shell) && Path::new("/usr/bin/env").exists() {
+        prologue.push_str("env() { /usr/bin/env \"$@\"; }\n");
+    }
+    prologue
+}
+
+/// True when the shell understands POSIX shell-function syntax.
+///
+/// `fish` and PowerShell do not, so they get no prologue rather than a syntax
+/// error on every command.
+fn posix_like_shell(shell: &str) -> bool {
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(shell)
+        .trim_start_matches('-');
+    matches!(
+        name,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "rsh"
+    )
+}
 
 /// Run a shell command in the workspace.
 pub struct BashTool;
@@ -48,10 +119,14 @@ impl Tool for BashTool {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS);
+        // The prologue is prepended to the command (not run in a separate shell):
+        // `<shell> -c "<prologue><command>"` keeps one process and one exit code.
+        let script = format!("{}{command}", shell_prologue(ctx.shell));
         let child = Command::new(ctx.shell)
             .arg("-c")
-            .arg(command)
+            .arg(script)
             .current_dir(ctx.workspace)
+            .env("PATH", toolchain_path())
             .env("OCR_SESSION_ID", ctx.session_id)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -92,5 +167,58 @@ impl Tool for BashTool {
         } else {
             Ok(format!("exit_code: {exit_code}\n{combined}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shell tool's PATH must include the toolchain bin dirs, so `cargo`
+    /// resolves in a plain shell call even though `<shell> -c` never sources
+    /// `~/.cargo/env` (Cody Reichenbach's report, 2027-01-01, ~/ocr_issues.md).
+    #[test]
+    fn toolchain_path_prepends_existing_cargo_and_local_bin_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let inherited = "/usr/bin:/bin";
+        let path = toolchain_path_for(Some(home), inherited);
+        let parts: Vec<&str> = path.split(':').collect();
+        assert_eq!(parts[0], home.join(".cargo/bin").to_string_lossy());
+        assert_eq!(parts[1], home.join(".local/bin").to_string_lossy());
+        assert!(parts.contains(&"/usr/bin"), "inherited PATH is kept: {path}");
+        // A dir already on PATH is never duplicated.
+        let inherited_with_cargo = format!("{}:/usr/bin", home.join(".cargo/bin").display());
+        let path = toolchain_path_for(Some(home), &inherited_with_cargo);
+        assert_eq!(
+            path.matches(home.join(".cargo/bin").to_string_lossy().as_ref())
+                .count(),
+            1,
+            "the cargo bin dir must appear once: {path}"
+        );
+        // A home without the dirs changes nothing.
+        let empty_home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            toolchain_path_for(Some(empty_home.path()), inherited),
+            "/usr/bin:/bin"
+        );
+    }
+
+    /// rsh's `env` builtin prints the whole environment as one JSON line. A POSIX
+    /// `env` function in the prologue restores one `KEY=value` per line, so
+    /// `env | grep '^PATH='` and `env | wc -l` behave like `/usr/bin/env`.
+    #[test]
+    fn posix_like_shells_get_the_env_shim_and_others_do_not() {
+        assert!(posix_like_shell("/usr/bin/rsh"));
+        assert!(posix_like_shell("bash"));
+        assert!(posix_like_shell("/bin/sh"));
+        assert!(!posix_like_shell("/usr/bin/fish"));
+        assert!(!posix_like_shell("pwsh"));
+
+        let prologue = shell_prologue("/usr/bin/rsh");
+        assert!(prologue.contains("/usr/bin/env"), "{prologue}");
+        assert_eq!(shell_prologue("/usr/bin/fish"), "", "fish gets no prologue");
     }
 }
