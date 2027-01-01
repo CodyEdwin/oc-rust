@@ -332,6 +332,16 @@ struct LiveAssistant {
     parts: Vec<LivePart>,
     /// Tool calls in arrival order; `LivePart::Tool` indexes into this list.
     tool_store: Vec<ToolView>,
+    /// Mid-turn nudges typed while the current step is still streaming.
+    ///
+    /// They are deliberately *not* pushed into `parts`: `parts` keeps growing (a
+    /// reasoning segment absorbs every later reasoning delta), so appending the
+    /// nudge there spliced the panel into the middle of a still-streaming thinking
+    /// block. Instead they render after every part — pinned to the bottom of the
+    /// log the way OpenCode shows a steered prompt — and at the step boundary
+    /// (`flush_pinned_users`) they move into `parts` in arrival order so the next
+    /// step's output renders below them.
+    pinned_users: Vec<String>,
 }
 
 /// One ordered piece of a live assistant turn.
@@ -343,8 +353,9 @@ enum LivePart {
     /// Index into `LiveAssistant::tool_store`.
     Tool(usize),
     /// A mid-turn steering nudge the user sent while the turn was streaming.
-    /// Rendered inline at the position it was sent (bottom of the log), like
-    /// OpenCode's steered user message, so it is visible while the turn runs.
+    /// Rendered at the step boundary the runtime delivered it at, so the step it
+    /// was typed during reads in full and the nudge sits below it — like
+    /// OpenCode's steered user message.
     User(String),
 }
 
@@ -353,6 +364,7 @@ impl LiveAssistant {
         Self {
             parts: Vec::new(),
             tool_store: Vec::new(),
+            pinned_users: Vec::new(),
         }
     }
 
@@ -381,23 +393,39 @@ impl LiveAssistant {
         self.parts.push(LivePart::Tool(index));
     }
 
-    /// Record a mid-turn steering nudge at its arrival position.
+    /// Record a mid-turn steering nudge, pinned to the bottom of the live turn.
     ///
-    /// Nudges belong to the live turn, not to the static transcript: `items` is the
-    /// snapshot from the start of the turn, so pushing the panel there would draw it
-    /// *above* the entire in-progress turn (off-screen in a long turn) instead of at
-    /// the bottom where the user just typed it.
-    fn push_user(&mut self, text: &str) -> usize {
-        self.parts.push(LivePart::User(text.to_string()));
-        self.parts.len() - 1
+    /// The nudge is held out of `parts` on purpose. `parts` is append-merged: a
+    /// trailing reasoning/text segment absorbs every later delta, so appending the
+    /// nudge there drew the panel *inside* a still-streaming thinking block and the
+    /// rest of the thinking then appeared below it. Instead the panel renders after
+    /// every part (the bottom of the log, where Cody just typed it) while the step
+    /// keeps streaming. At the step boundary `flush_pinned_users` moves it into
+    /// `parts`, so the next step's output renders below the nudge — exactly how
+    /// OpenCode shows a steered prompt.
+    fn push_user(&mut self, text: &str) {
+        self.pinned_users.push(text.to_string());
+    }
+
+    /// Move pinned nudges into the ordered transcript at the current step boundary.
+    ///
+    /// Called on `AgentEvent::StepFinished`: everything already in `parts` belongs to
+    /// the step that just ended, so the nudges sent during it now sit at the end of
+    /// that step and the next step's output streams below them.
+    fn flush_pinned_users(&mut self) {
+        for text in self.pinned_users.drain(..) {
+            self.parts.push(LivePart::User(text));
+        }
     }
 
     /// True when a nudge with exactly this text is already shown in the live turn,
     /// so a confirmation event never draws the same message twice.
     fn has_user(&self, text: &str) -> bool {
-        self.parts
-            .iter()
-            .any(|part| matches!(part, LivePart::User(existing) if existing == text))
+        self.pinned_users.iter().any(|existing| existing == text)
+            || self
+                .parts
+                .iter()
+                .any(|part| matches!(part, LivePart::User(existing) if existing == text))
     }
 
     /// All tool calls seen so far, in arrival order.
@@ -451,6 +479,78 @@ struct ScrollbarGeometry {
     thumb_h: u16,
 }
 
+/// One numbered marker drawn on the chat scrollbar for an assistant text reply.
+///
+/// Markers are stacked bottom-up in reply order: `number == 1` is the most recent
+/// reply and sits lowest, `number == 2` the next most recent above it, and so on.
+/// Each marker remembers the content row its reply starts on (`row`) so a click can
+/// jump the chat view there, and the screen row it was last drawn on (`y`) so the
+/// mouse handler can hit-test without recomputing the layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplyMarker {
+    /// 1 = most recent reply, 2 = next most recent, ... (capped at `MAX_REPLY_MARKERS`).
+    number: usize,
+    /// Content row in the scrollable transcript where the reply's prose starts.
+    row: usize,
+    /// Screen row the marker was drawn on in the last frame.
+    y: u16,
+}
+
+/// Upper bound on numbered reply markers drawn on the scrollbar.
+///
+/// The track is one column wide and each marker gets exactly one cell, so the
+/// label is a single glyph (`1`..`9`, then `a`..`z`) — 35 distinct numbers.
+/// Older replies stay reachable by scrolling the chat.
+const MAX_REPLY_MARKERS: usize = 35;
+
+/// Single glyph for a reply marker number: `1`..`9`, then `a`..`z`.
+fn reply_marker_glyph(number: usize) -> char {
+    char::from_digit(number as u32, 36).unwrap_or('•')
+}
+
+/// Map reply anchors onto scrollbar track rows for one frame.
+///
+/// `anchors` are the transcript rows where each assistant text reply starts,
+/// oldest first, and `number` is assigned bottom-up (newest reply = 1) so the
+/// lowest dot on the track is always the newest answer. Each anchor's track
+/// row is proportional to its content row — the marker travels with the text it
+/// points at as content grows — and when two replies map to the same row the
+/// older one stacks upward so markers never overlap. Anything that would land
+/// above the track is dropped (still reachable by scrolling).
+fn compute_reply_markers(
+    anchors: &[usize],
+    total_lines: usize,
+    track_y: u16,
+    track_h: u16,
+) -> Vec<ReplyMarker> {
+    if anchors.is_empty() || total_lines == 0 || track_h == 0 {
+        return Vec::new();
+    }
+    let content_span = total_lines.saturating_sub(1).max(1) as u64;
+    let track_span = u64::from(track_h.saturating_sub(1));
+    let top = i32::from(track_y);
+    let mut limit = i32::from(track_y) + i32::from(track_h) - 1;
+    let mut markers = Vec::new();
+    for (index, line) in anchors.iter().enumerate().rev() {
+        let number = anchors.len() - index;
+        let proportional = u64::from(track_y) + (*line as u64).min(content_span) * track_span / content_span;
+        let y = (proportional as i32).min(limit);
+        if y < top {
+            break;
+        }
+        markers.push(ReplyMarker {
+            number,
+            row: *line,
+            y: y as u16,
+        });
+        limit = y - 1;
+        if limit < top {
+            break;
+        }
+    }
+    markers
+}
+
 /// Cached render of the static transcript plus the index of every collapsible
 /// tool header row.
 ///
@@ -468,6 +568,10 @@ struct LineCache {
     /// `lines`. Recorded once while building the cache so hit-testing each frame
     /// is a lookup instead of a full-transcript rescan.
     header_rows: Vec<(String, usize, usize)>,
+    /// First rendered row of every assistant text reply in `lines`, oldest first.
+    /// Feeds the numbered scrollbar markers; recorded during the same pass as
+    /// `header_rows` so no extra transcript scan is needed per frame.
+    reply_rows: Vec<usize>,
 }
 
 impl LineCache {
@@ -538,6 +642,75 @@ fn starts_indented(line: &Line<'static>) -> bool {
     }
 }
 
+/// Plain text of a rendered row, for locating prose rows inside a transcript.
+fn plain_row_text(line: &Line<'static>) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(span.content.as_ref());
+    }
+    out
+}
+
+/// Row at or after `from` where a prose block starting with `text` was rendered.
+///
+/// Assistant prose is drawn by `push_text_lines` as one plain single-span row per
+/// wrapped line, so the first wrapped line is an exact match for the row where the
+/// reply starts. Searching forward from a cursor keeps repeated identical replies
+/// (e.g. "Done." twice) resolving to their own rows instead of the first one.
+fn find_prose_row(lines: &[Line<'static>], from: usize, text: &str, width: usize) -> Option<usize> {
+    let first = wrap_text(text, width.max(8)).into_iter().next()?;
+    let needle = first.trim_end();
+    if needle.is_empty() {
+        return None;
+    }
+    (from.min(lines.len())..lines.len()).find(|&index| plain_row_text(&lines[index]).trim_end() == needle)
+}
+
+/// First rendered row of every assistant text reply, oldest first.
+///
+/// Runs once per cache rebuild, in the same pass as `collect_header_rows`, and feeds
+/// the numbered scrollbar markers. Only replies with prose get a marker: a step that
+/// was pure thinking or tool calls has nothing for the reader to jump back to.
+fn collect_reply_rows(items: &[Item], lines: &[Line<'static>], width: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for item in items {
+        let Item::Assistant { text, .. } = item else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let Some(row) = find_prose_row(lines, cursor, text, width) else {
+            continue;
+        };
+        out.push(row);
+        cursor = row + 1;
+    }
+    out
+}
+
+/// Row inside the live tail where the streaming reply's prose starts, if any.
+///
+/// The turn still on screen has not been folded into `items` yet, so its reply needs
+/// its own anchor or the newest marker would point at the *previous* answer while the
+/// live one streams below it.
+fn live_reply_row(live: &LiveAssistant, live_lines: &[Line<'static>], width: usize) -> Option<usize> {
+    let newest = live.parts.iter().rev().find_map(|part| match part {
+        LivePart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    })?;
+    // The newest text part is at the end of the live tail, but a step can hold an
+    // earlier text part with the same opening line; scan from the last match instead.
+    let mut row = None;
+    let mut cursor = 0usize;
+    while let Some(found) = find_prose_row(live_lines, cursor, newest, width) {
+        row = Some(found);
+        cursor = found + 1;
+    }
+    row
+}
+
 struct App {
     runtime: Arc<AgentRuntime>,
     session: Session,
@@ -577,6 +750,9 @@ struct App {
     scrollbar: Option<ScrollbarGeometry>,
     /// Row offset inside the thumb while dragging it with the mouse.
     scrollbar_drag: Option<u16>,
+    /// Numbered reply markers drawn on the scrollbar track in the last frame,
+    /// newest reply first (`number == 1`). Hit-testing a click is a lookup here.
+    reply_markers: Vec<ReplyMarker>,
     /// Clickable "↓ Jump to latest" rect shown above the composer while scrolled up.
     jump_button: Option<Rect>,
     /// Tool call ids the user expanded by clicking. Every tool card except
@@ -652,6 +828,7 @@ impl App {
             line_cache: None,
             scrollbar: None,
             scrollbar_drag: None,
+            reply_markers: Vec::new(),
             jump_button: None,
             expanded_tools: std::collections::BTreeSet::new(),
             tool_hits: Vec::new(),
@@ -1035,6 +1212,60 @@ impl App {
         self.follow = true;
     }
 
+    /// Jump the chat view so the reply marked by `marker` sits at the top of the viewport.
+    ///
+    /// The marker remembers the transcript row its reply starts on, so the jump is exact
+    /// (and stays exact as content grows above it, because the row is content-relative).
+    fn jump_to_reply(&mut self, marker: ReplyMarker) {
+        let max_scroll = self.last_max_scroll;
+        self.scroll = marker.row.min(max_scroll);
+        self.follow = self.scroll >= max_scroll;
+    }
+
+    /// Draw the numbered reply markers on the scrollbar track and remember their rows.
+    ///
+    /// Anchors are the first transcript row of every assistant text reply, oldest first:
+    /// the cached static replies plus the live turn's newest text part (which has no cache
+    /// entry yet). `compute_reply_markers` maps each anchor onto the track proportionally to
+    /// its content row, so a marker sits next to the text it points at and moves with the
+    /// content; collisions stack older markers upward and the newest reply stays lowest.
+    fn draw_reply_markers(&mut self, frame: &mut Frame<'_>, anchors: &[usize], total_lines: usize) {
+        let Some(geo) = self.scrollbar else {
+            self.reply_markers.clear();
+            return;
+        };
+        // Only the newest MAX_REPLY_MARKERS replies can be labelled; older ones stay
+        // reachable by scrolling.
+        let mut anchors: Vec<usize> = anchors.to_vec();
+        if anchors.len() > MAX_REPLY_MARKERS {
+            anchors.drain(..anchors.len() - MAX_REPLY_MARKERS);
+        }
+        self.reply_markers = compute_reply_markers(&anchors, total_lines, geo.track_y, geo.track_h);
+        for marker in &self.reply_markers {
+            let glyph = reply_marker_glyph(marker.number).to_string();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    glyph,
+                    Style::default()
+                        .bg(pal().accent)
+                        .fg(pal().bg)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                Rect {
+                    x: geo.track_x,
+                    y: marker.y,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+    }
+
+    /// Marker under the given screen cell, if any.
+    fn marker_at(&self, row: u16) -> Option<ReplyMarker> {
+        self.reply_markers.iter().copied().find(|m| m.y == row)
+    }
+
     /// Handle wheel scrolling anywhere plus clicking/dragging the scrollbar thumb.
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
@@ -1071,6 +1302,12 @@ impl App {
                     && mouse.column.saturating_add(1) >= geo.track_x
                     && mouse.column <= geo.track_x.saturating_add(1);
                 if !on_track {
+                    return;
+                }
+                // A numbered reply marker wins over thumb grabbing and track paging: it is
+                // drawn on top of the track, so a click on it jumps to that reply.
+                if let Some(marker) = self.marker_at(mouse.row) {
+                    self.jump_to_reply(marker);
                     return;
                 }
                 if mouse.row < geo.thumb_y {
@@ -2160,7 +2397,11 @@ impl App {
                     live.push_user(&text);
                 }
             }
-            AgentEvent::StepFinished { .. } | AgentEvent::TurnFinished { .. } | AgentEvent::Error(_) => {}
+            // The step boundary: nudges sent while this step streamed move into the
+            // ordered transcript, so the next step's output renders below them (the way
+            // OpenCode keeps a steered prompt attached where it was sent).
+            AgentEvent::StepFinished { .. } => live.flush_pinned_users(),
+            AgentEvent::TurnFinished { .. } | AgentEvent::Error(_) => {}
         }
     }
 
@@ -2598,12 +2839,16 @@ impl App {
             // already in hand. Per-frame hit-testing then becomes a lookup instead of a
             // full-transcript rescan (that scan was the TUI's main CPU cost on long chats).
             let header_rows = collect_header_rows(&self.items, &static_lines);
+            // Same pass records where each assistant reply's prose starts, feeding the
+            // numbered scrollbar markers without a second transcript scan.
+            let reply_rows = collect_reply_rows(&self.items, &static_lines, inner_width);
             self.line_cache = Some(LineCache {
                 version: self.items_version,
                 width: inner_width,
                 verbose: self.verbose,
                 lines: static_lines,
                 header_rows,
+                reply_rows,
             });
         }
         // Only the cached static transcript is kept between frames; the live tail and the
@@ -2696,9 +2941,26 @@ impl App {
                 })),
                 thumb,
             );
+            // Anchors: transcript rows where each assistant reply's prose starts, oldest
+            // first. The static cache supplies the settled replies; the still-streaming
+            // turn contributes its own anchor so the newest reply is marker number 1.
+            let mut anchors: Vec<usize> = self
+                .line_cache
+                .as_ref()
+                .map(|cache| cache.reply_rows.clone())
+                .unwrap_or_default();
+            if let Some(live) = &self.live {
+                if let Some(row) = live_reply_row(live, &live_lines, inner_width) {
+                    anchors.push(static_count + row);
+                }
+            }
+            // Numbered reply markers: every assistant reply gets a clickable dot on the
+            // scrollbar track, newest at the bottom (number 1) and older ones stacked up.
+            self.draw_reply_markers(frame, &anchors, total);
         } else {
             self.scrollbar = None;
             self.scrollbar_drag = None;
+            self.reply_markers.clear();
         }
         // Hit-test tool headers using the row indices recorded with the cached
         // transcript. This used to rescan and re-flatten the whole transcript on
@@ -3205,8 +3467,8 @@ fn push_live_lines(
                     push_tool_block(lines, tool, &mut first, width, verbose, spinner, expanded_tools);
                 }
             }
-            // A steering nudge renders inline at the point it was sent, using the
-            // same panel as a normal prompt so it reads as part of the conversation.
+            // A nudge that already crossed a step boundary sits at its real place in the
+            // order: after the step it was sent during and before the next step's output.
             LivePart::User(text) => {
                 push_user_panel(lines, text, width);
                 // The panel is a full block like any other part, so the next tool card
@@ -3221,6 +3483,13 @@ fn push_live_lines(
             format!("{} thinking…", SPINNER[frame % SPINNER.len()]),
             Style::default().fg(pal().muted_dim),
         )));
+    }
+    // Nudges typed during the step that is still streaming are pinned below every part
+    // of that step: the thinking/text block keeps growing above them, and the panel stays
+    // at the bottom of the log where Cody just typed it. At the step boundary they move
+    // into `parts` (see `flush_pinned_users`).
+    for text in &live.pinned_users {
+        push_user_panel(lines, text, width);
     }
     lines.push(Line::from(""));
 }
@@ -4456,7 +4725,8 @@ Use /verbose off for compact previews.
 Prompt editor: Enter send · Shift+Enter or Ctrl+J newline (multi-line prompt grows up to 8 rows) · ←/→ move ·
 Home/End line start/end · ↑/↓ move between lines when editing multi-line text (otherwise scroll chat) ·
 Backspace works via Backspace, Ctrl+H, 0x7f, 0x08 · Ctrl+W delete word · Ctrl+U clear · paste supported.
-Chat: PgUp/PgDn · ↑/↓/Shift+↑↓ · mouse wheel · click/drag the scrollbar · click '↓ Jump to latest' above the
+Chat: PgUp/PgDn · ↑/↓/Shift+↑↓ · mouse wheel · click/drag the scrollbar · click a numbered reply marker on the
+scrollbar track to jump to that answer (1 = most recent) · click '↓ Jump to latest' above the
 composer when scrolled up · Ctrl+Home top · Ctrl+End bottom. Esc cancels a turn / clears input · Ctrl+C quit.
 Permission modal: y/Enter allow · n/Esc deny · Ctrl+C deny & cancel.";
 
@@ -4506,6 +4776,23 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// Render just a live turn into one string, for live-tail ordering tests.
+    fn live_render(live: &LiveAssistant, width: usize) -> String {
+        let mut lines = Vec::new();
+        let expanded = std::collections::BTreeSet::new();
+        push_live_lines(&mut lines, live, width, 0, true, &expanded);
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn new_app(
@@ -5484,6 +5771,149 @@ mod tests {
         let text = flatten(&lines);
         assert!(text.contains("⌕ grep /fn main/  in src  include=*.rs"), "{text}");
         assert!(text.contains("src/main.rs:1: fn main() {"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn reply_markers_number_newest_lowest_and_click_jumps_to_the_reply() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        // Three assistant replies spread through a long transcript so their markers are
+        // distinct rows on the track.
+        for index in 0..3 {
+            app.items
+                .push(Item::User(format!("question {index} {}", "padding ".repeat(20))));
+            app.items.push(Item::Assistant {
+                text: format!("answer {index}"),
+                reasoning: String::new(),
+                tools: Vec::new(),
+            });
+        }
+        app.items_version = app.items_version.wrapping_add(1);
+        app.follow = true;
+        let _ = render_text(&mut app, 100, 20);
+
+        let markers = app.reply_markers.clone();
+        assert_eq!(markers.len(), 3, "one marker per assistant text reply");
+        // Newest reply is number 1 and sits lowest on the track.
+        let one = markers.iter().find(|m| m.number == 1).expect("marker 1");
+        let two = markers.iter().find(|m| m.number == 2).expect("marker 2");
+        let three = markers.iter().find(|m| m.number == 3).expect("marker 3");
+        assert!(
+            one.y > two.y && two.y > three.y,
+            "markers stack bottom-up in reply order: {markers:?}"
+        );
+        // Markers point at the rows where each reply's prose actually starts.
+        let cache = app.line_cache.as_ref().expect("line cache");
+        assert_eq!(cache.reply_rows.len(), 3, "every reply row is recorded");
+        assert_eq!(one.row, cache.reply_rows[2]);
+        assert_eq!(three.row, cache.reply_rows[0]);
+        let text_of = |row: usize| -> String {
+            cache.lines[row]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+        assert_eq!(text_of(one.row), "answer 2", "marker 1 = newest reply");
+        assert_eq!(text_of(three.row), "answer 0", "marker 3 = oldest reply");
+
+        // Clicking the oldest marker (row 3) jumps the view so that reply is visible.
+        let geo = app.scrollbar.expect("scrollbar geometry");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: geo.track_x,
+            row: three.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, three.row, "clicking a marker jumps to its reply");
+        let text = render_text(&mut app, 100, 20);
+        assert!(
+            text.contains("answer 0"),
+            "the jumped-to reply must be on screen:\n{text}"
+        );
+        // Markers scroll with the content: after jumping, the track rows are unchanged
+        // because they are derived from content rows, and the newest is still lowest.
+        let after = app.reply_markers.clone();
+        assert_eq!(
+            after.iter().map(|m| (m.number, m.y)).collect::<Vec<_>>(),
+            markers.iter().map(|m| (m.number, m.y)).collect::<Vec<_>>(),
+            "marker positions follow content, not scroll: {after:?}"
+        );
+    }
+
+    /// One assistant text reply gets exactly one marker; a pure tool/thinking step gets none.
+    #[test]
+    fn reply_markers_skip_steps_without_prose() {
+        let items = vec![
+            Item::Assistant {
+                text: "first answer".into(),
+                reasoning: String::new(),
+                tools: Vec::new(),
+            },
+            Item::Assistant {
+                text: String::new(),
+                reasoning: "thinking only".into(),
+                tools: Vec::new(),
+            },
+            Item::Assistant {
+                text: "second answer".into(),
+                reasoning: String::new(),
+                tools: Vec::new(),
+            },
+        ];
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for item in &items {
+            push_item_lines(&mut lines, item, 90, true, &Default::default());
+        }
+        let rows = collect_reply_rows(&items, &lines, 90);
+        assert_eq!(rows.len(), 2, "only prose replies get markers: {rows:?}");
+        let text_of = |row: usize| -> String {
+            lines[row]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+        assert_eq!(text_of(rows[0]), "first answer");
+        assert_eq!(text_of(rows[1]), "second answer");
+    }
+
+    /// Marker layout: proportional to content, colliding markers stack upward and the
+    /// newest stays lowest; markers that would land above the track are dropped.
+    #[test]
+    fn reply_markers_stack_upward_on_collisions() {
+        // Three replies near the end of a long transcript: all map to the trailing rows
+        // of the track, so the older ones stack upward instead of overlapping.
+        let markers = compute_reply_markers(&[990, 995, 999], 1000, 5, 10);
+        assert_eq!(markers.len(), 3);
+        assert_eq!(
+            markers.iter().map(|m| m.number).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "newest first"
+        );
+        assert_eq!(markers[0].y, 14, "newest keeps its true track row (bottom)");
+        assert_eq!(markers[1].y, 13, "the next stacks upward");
+        assert_eq!(markers[2].y, 12, "and so on");
+        assert!(
+            markers.iter().all(|m| m.y >= 5 && m.y <= 14),
+            "every marker stays inside the track: {markers:?}"
+        );
+
+        // Replies filed at the very top of the content have no room above them on the
+        // track, so the colliding older markers are dropped rather than pinned off-track.
+        let crowded = compute_reply_markers(&[0, 1, 2], 1000, 5, 10);
+        assert_eq!(crowded.len(), 1, "only the newest fits: {crowded:?}");
+        assert_eq!(crowded[0].y, 5, "at the top row of the track");
+
+        // A marker past the end of the content clamps to the last track row.
+        let markers = compute_reply_markers(&[2000], 1000, 5, 10);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].y, 14, "clamped to the bottom of the track");
+        // No track rows at all means no markers.
+        assert!(compute_reply_markers(&[0, 10], 100, 5, 0).is_empty());
+        assert!(compute_reply_markers(&[], 100, 5, 10).is_empty());
     }
 
     #[tokio::test]
@@ -6499,6 +6929,8 @@ mod tests {
             text: "second nudge".into(),
         });
 
+        // While the step still streams, the panels are pinned below every part of it,
+        // in arrival order, and each renders exactly once despite the confirmation.
         let text = render_text(&mut app, 110, 40);
         assert_eq!(
             text.matches("first nudge").count(),
@@ -6515,8 +6947,88 @@ mod tests {
         let working = text.find("working on it").unwrap();
         let more = text.find("more output").unwrap();
         assert!(
-            working < first && first < more && more < second,
-            "nudges must keep arrival order between output segments:\n{text}"
+            working < more && more < first && first < second,
+            "nudges stay pinned below the streaming step, in arrival order:\n{text}"
+        );
+
+        // The step boundary moves them into the ordered transcript, so the next step's
+        // output renders below them instead of pushing the panels down again.
+        app.on_agent_event(AgentEvent::StepFinished {
+            step: 1,
+            message_id: "msg_step".into(),
+        });
+        app.on_agent_event(AgentEvent::TextDelta("next step output".into()));
+        let text = render_text(&mut app, 110, 40);
+        assert_eq!(text.matches("first nudge").count(), 1, "{text}");
+        assert_eq!(text.matches("second nudge").count(), 1, "{text}");
+        let first = text.find("first nudge").unwrap();
+        let second = text.find("second nudge").unwrap();
+        let next = text.find("next step output").unwrap();
+        assert!(
+            first < second && second < next,
+            "after the step boundary the next step streams below the nudges:\n{text}"
+        );
+    }
+
+    /// A nudge typed while the model is still thinking must not be spliced into the
+    /// middle of the thinking block: the block keeps growing above the panel, which
+    /// stays pinned to the bottom of the live turn (Cody's report, 2027-01-01).
+    #[test]
+    fn live_nudge_stays_pinned_below_a_growing_thinking_block() {
+        let mut live = LiveAssistant::new();
+        live.push_reasoning("first half of the thinking ");
+        live.push_text("working on it");
+        // Cody types while that step is still streaming.
+        live.push_user("mid-turn nudge");
+        // The reasoning and text keep streaming after the nudge arrived.
+        live.push_reasoning("second half of the thinking");
+        live.push_text("more output");
+
+        let text = live_render(&live, 110);
+        let nudge = text.find("mid-turn nudge").expect("the nudge must be rendered");
+        for part in [
+            "first half of the thinking",
+            "working on it",
+            "second half of the thinking",
+            "more output",
+        ] {
+            let at = text
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} missing:\n{text}"));
+            assert!(
+                at < nudge,
+                "`{part}` must render above the pinned nudge, not below it:\n{text}"
+            );
+        }
+        assert_eq!(
+            text.matches("mid-turn nudge").count(),
+            1,
+            "the pinned nudge must render exactly once:\n{text}"
+        );
+    }
+
+    /// Two nudges typed during one step keep their arrival order and both move into
+    /// the transcript together at the step boundary.
+    #[test]
+    fn pinned_nudges_flush_into_the_transcript_at_the_step_boundary() {
+        let mut live = LiveAssistant::new();
+        live.push_reasoning("thinking");
+        live.push_user("nudge one");
+        live.push_user("nudge two");
+        let pinned = live_render(&live, 110);
+        assert!(
+            pinned.find("thinking").unwrap() < pinned.find("nudge one").unwrap()
+                && pinned.find("nudge one").unwrap() < pinned.find("nudge two").unwrap(),
+            "pinned nudges keep arrival order below the step:\n{pinned}"
+        );
+
+        live.flush_pinned_users();
+        assert!(live.pinned_users.is_empty(), "the pin list is drained");
+        live.push_text("after the boundary");
+        let flushed = live_render(&live, 110);
+        assert!(
+            flushed.find("nudge two").unwrap() < flushed.find("after the boundary").unwrap(),
+            "flushed nudges sit above the next step's output:\n{flushed}"
         );
     }
 
