@@ -66,6 +66,12 @@ const SIDEBAR_WIDTH: u16 = 34;
 /// amount so the box, the ■ wave and the Ready line all hang off one vertical
 /// edge (Cody Reichenbach, confirmed against a screenshot of the real TUI).
 const BOX_GUTTER: u16 = 2;
+/// Number of blocks in the bottom-left working animation.
+///
+/// Even on purpose: the animation lights one block from each end and walks the
+/// pair inwards, so an even count lets the two meet in the middle instead of
+/// overlapping on one block.
+const WORKING_BLOCKS: usize = 6;
 const MAX_NOTICES: usize = 12;
 
 // Palette colors come from the active bundled theme (`theme.rs`); the default is
@@ -3756,20 +3762,23 @@ impl App {
         let left_room = (width as usize).saturating_sub(UnicodeWidthStr::width(hints) + 1);
         let mut spans: Vec<Span<'static>> = vec![Span::raw(" ".repeat(gutter as usize))];
         if self.running {
-            // OpenCode-style bottom-left working animation: a wave of 10 dots sweeping blue
-            // across dim dots, followed by the interrupt hint and live progress.
-            let dots = 10usize;
-            let wave = (self.spinner as f32 * 0.65) % (dots as f32 + 4.0);
-            for index in 0..dots {
-                let mut distance = (index as f32 - wave).abs();
-                if distance > (dots as f32 + 4.0) / 2.0 {
-                    distance = (dots as f32 + 4.0) - distance;
-                }
-                let intensity = (1.0 - distance / 3.2).clamp(0.0, 1.0);
+            // Bottom-left working animation: six blocks with a gap between every
+            // pair, and two lit blocks walking inwards from the outer edges —
+            // `■ ▫ ▫ ▫ ▫ ■` -> `▫ ■ ▫ ▫ ■ ▫` -> `▫ ▫ ■ ■ ▫ ▫` — then back out
+            // again. Cody Reichenbach (2027-01-01): "a box missing inbetween every
+            // other block, leaving the two outer ones then moving inwards every
+            // other block".
+            let blocks = WORKING_BLOCKS;
+            let phase = self.spinner % (blocks / 2);
+            for index in 0..blocks {
+                let lit = working_block_is_lit(blocks, phase, index);
                 spans.push(Span::styled(
                     "■",
-                    Style::default().fg(lerp_rgb(pal().muted_dim, pal().accent, intensity)),
+                    Style::default().fg(if lit { pal().accent } else { pal().muted_dim }),
                 ));
+                if index + 1 < blocks {
+                    spans.push(Span::raw(" "));
+                }
             }
             let tool = self
                 .live
@@ -3778,7 +3787,9 @@ impl App {
                 .map(|t| format!(" · {}", t.name))
                 .unwrap_or_default();
             let tail = format!("  esc interrupt · Working in {dir}{tool}");
-            let room = left_room.saturating_sub(dots + 1).max(8);
+            // Each block costs a cell and its own gap, minus the trailing one.
+            let animation_width = blocks * 2 - 1;
+            let room = left_room.saturating_sub(animation_width + 1).max(8);
             spans.push(Span::styled(
                 truncate(&tail, room),
                 Style::default().fg(pal().muted),
@@ -3860,17 +3871,20 @@ impl App {
     }
 }
 
-/// Blend two RGB colors for the working-dot wave animation.
-fn lerp_rgb(from: Color, to: Color, t: f32) -> Color {
-    let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (from, to) else {
-        return if t > 0.5 { to } else { from };
-    };
-    let t = t.clamp(0.0, 1.0);
-    Color::Rgb(
-        (r1 as f32 + (r2 as f32 - r1 as f32) * t).round() as u8,
-        (g1 as f32 + (g2 as f32 - g1 as f32) * t).round() as u8,
-        (b1 as f32 + (b2 as f32 - b1 as f32) * t).round() as u8,
-    )
+/// True when the block at `index` is one of the two lit blocks of the working
+/// animation, for a given `phase`.
+///
+/// The pair starts on the two outer blocks and walks one step inwards per phase,
+/// then jumps back out — `■ · · · · ■` -> `· ■ · · ■ ·` -> `· · ■ ■ · ·`.
+/// Kept as a pure function so the regression test can assert the walk without
+/// rendering a frame.
+fn working_block_is_lit(blocks: usize, phase: usize, index: usize) -> bool {
+    if blocks == 0 || index >= blocks {
+        return false;
+    }
+    let period = (blocks / 2).max(1);
+    let step = phase % period;
+    index == step || index == blocks - 1 - step
 }
 
 fn title_case(value: &str) -> String {
@@ -4606,10 +4620,14 @@ fn push_tool_block(
     if !expanded {
         let icon = tool_icon(&tool.name);
         let target = collapsed_target(tool);
+        // A card still in flight shows the spinner in its header, so the running
+        // state is visible whether the card is collapsed or expanded: collapsing
+        // it must not hide the fact that the command is still going.
+        let art = tool_header_icon(icon, tool.done, spinner);
         push_tool_header(
             lines,
             first,
-            &format!("▸ {icon}"),
+            &format!("▸ {art}"),
             &display_tool_name(&tool.name),
             &target,
             Style::default().fg(pal().text),
@@ -4624,6 +4642,23 @@ fn push_tool_block(
         "shell" | "bash" => push_bash_tool(lines, tool, first, arrow, width, verbose, spinner),
         "read" => push_read_tool(lines, tool, first, arrow, width, verbose, spinner),
         _ => push_generic_tool(lines, tool, first, arrow, width, verbose, spinner),
+    }
+}
+
+/// Icon for a tool card header: the tool's own glyph once the call has finished,
+/// or the animated spinner frame while it is still in flight.
+///
+/// The running frame belongs to the *header* because the header is the only row a
+/// collapsed card shows. It used to live only in the expanded body, so collapsing
+/// a shell card — the normal state while it works — made the running animation
+/// disappear entirely, which is the bug Cody Reichenbach reported (2027-01-01).
+/// Both states now open with the same glyph: `⠹ ▶ shell cargo test` collapsed,
+/// and the same header above the `$ command` line when expanded.
+fn tool_header_icon(icon: &str, done: bool, spinner: usize) -> String {
+    if done {
+        icon.to_string()
+    } else {
+        format!("{} {icon}", SPINNER[spinner % SPINNER.len()])
     }
 }
 
@@ -4658,7 +4693,7 @@ fn push_generic_tool(
     verbose: bool,
     spinner: usize,
 ) {
-    let icon = tool_icon(&tool.name);
+    let icon = tool_header_icon(tool_icon(&tool.name), tool.done, spinner);
     let target = tool_target_summary(tool);
     push_tool_header(
         lines,
@@ -4921,7 +4956,7 @@ fn push_edit_tool(
     push_tool_header(
         lines,
         first,
-        &format!("{arrow}✎"),
+        &format!("{arrow}{}", tool_header_icon("✎", tool.done, spinner)),
         "edit",
         &header_target,
         Style::default().fg(pal().text),
@@ -5019,7 +5054,7 @@ fn push_write_tool(
     push_tool_header(
         lines,
         first,
-        &format!("{arrow}✎"),
+        &format!("{arrow}{}", tool_header_icon("✎", tool.done, spinner)),
         "write",
         &header_target,
         Style::default().fg(pal().text),
@@ -5085,7 +5120,7 @@ fn push_bash_tool(
 ) {
     let command = arg_str(&tool.input, "command").unwrap_or("");
     let timeout = tool.input.get("timeout").and_then(Value::as_u64);
-    let icon = format!("{arrow}▶");
+    let icon = format!("{arrow}{}", tool_header_icon("▶", tool.done, spinner));
     let target = timeout.map(|t| format!("timeout={t}s")).unwrap_or_default();
     push_tool_header(lines, first, &icon, "shell", &target, style_dim(), width);
     // Show the full command on its own shell-prompt line with shell syntax colors.
@@ -5177,7 +5212,7 @@ fn push_read_tool(
     push_tool_header(
         lines,
         first,
-        &format!("{arrow}▤"),
+        &format!("{arrow}{}", tool_header_icon("▤", tool.done, spinner)),
         "read",
         &target,
         Style::default().fg(pal().text),
@@ -5586,9 +5621,11 @@ mod tests {
         assert!(text.contains("Hello Cody Reichenbach"), "{text}");
         assert!(text.contains("thinking · checking files"), "{text}");
         assert!(text.contains("read"), "{text}");
-        // OpenCode-style working animation: dot wave + "esc interrupt" bottom-left, no elapsed timer.
+        // Working animation: six blocks with a gap between every pair, the two
+        // outer ones lit (`■ ■ ■ ■ ■ ■` in alternating light/dim colours) and the
+        // lit pair walking inwards one step per frame.
         assert!(
-            text.contains("■■■■") && text.contains("esc interrupt"),
+            text.contains("■ ■ ■ ■ ■ ■") && text.contains("esc interrupt"),
             "working animation missing: {text}"
         );
         assert!(
@@ -5690,6 +5727,39 @@ mod tests {
             dots_col, bar_col,
             "working animation starts at column {dots_col} but the composer box starts at {bar_col}\n{text}"
         );
+    }
+
+    /// Cody Reichenbach (2027-01-01): the bottom-left working animation is a row
+    /// of blocks with a gap between every pair, and the lit pair starts on the
+    /// two outer blocks and walks one block inwards per frame.
+    #[test]
+    fn working_animation_lit_pair_walks_inwards_from_the_outer_blocks() {
+        let blocks = WORKING_BLOCKS;
+        // Frame by frame: the lit indices, outer pair first, meeting in the middle.
+        let expected: Vec<Vec<usize>> = vec![vec![0, 5], vec![1, 4], vec![2, 3]];
+        for (phase, want) in expected.iter().enumerate() {
+            let lit: Vec<usize> = (0..blocks)
+                .filter(|&index| working_block_is_lit(blocks, phase, index))
+                .collect();
+            assert_eq!(
+                &lit, want,
+                "phase {phase} should light the blocks {want:?}, lit {lit:?}"
+            );
+        }
+        // The pair wraps back to the outer blocks after the middle, so a long
+        // turn keeps animating instead of freezing on the centre.
+        let wrapped: Vec<usize> = (0..blocks)
+            .filter(|&index| working_block_is_lit(blocks, expected.len(), index))
+            .collect();
+        assert_eq!(wrapped, vec![0, 5], "the walk must restart from the outer pair");
+        // A pair is always exactly two distinct blocks for an even count.
+        for phase in 0..blocks {
+            let lit: Vec<usize> = (0..blocks)
+                .filter(|&index| working_block_is_lit(blocks, phase, index))
+                .collect();
+            assert_eq!(lit.len(), 2, "phase {phase} lit {lit:?}");
+            assert_ne!(lit[0], lit[1], "phase {phase} lit the same block twice");
+        }
     }
 
     #[tokio::test]
@@ -7092,6 +7162,80 @@ mod tests {
         assert!(
             !recollapsed.contains("all 82 tests passed"),
             "second click should collapse again: {recollapsed}"
+        );
+    }
+
+    /// Cody Reichenbach (2027-01-01): the running animation for a shell command
+    /// must show whether the card is collapsed or expanded.
+    ///
+    /// It used to live only in the expanded body, so a collapsed running shell —
+    /// the normal state, since every card starts collapsed — showed nothing at
+    /// all, and a long `cargo test` looked dead. The spinner is now part of the
+    /// header, which both states render, so both carry it.
+    #[tokio::test]
+    async fn running_shell_spinner_shows_collapsed_and_expanded() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+        // A shell call that has started and not finished: `done: false`.
+        app.live = Some(LiveAssistant::new());
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call_shell_run".into(),
+            name: "shell".into(),
+            input: json!({"command": "cargo test --workspace"}),
+        });
+
+        // Collapsed (the default): the spinner frame is in the header.
+        for (frame, glyph) in SPINNER.iter().enumerate() {
+            app.spinner = frame;
+            let collapsed = render_text(&mut app, 110, 24);
+            assert!(
+                collapsed.contains(&format!("▸ {glyph} ▶ shell")),
+                "collapsed running shell must show spinner frame {frame}: {collapsed}"
+            );
+            assert!(
+                collapsed.contains("cargo test --workspace"),
+                "collapsed header must still name the command: {collapsed}"
+            );
+        }
+
+        // Expanded: the same header carries the spinner, and the command and its
+        // body appear below it.
+        app.spinner = 3;
+        app.toggle_expanded_tool("call_shell_run".to_string());
+        let expanded = render_text(&mut app, 110, 24);
+        assert!(
+            expanded.contains(&format!("▾ {} ▶ shell", SPINNER[3])),
+            "expanded running shell must show the spinner too: {expanded}"
+        );
+        assert!(
+            expanded.contains("$ cargo test --workspace"),
+            "expanded shell must show its command line: {expanded}"
+        );
+        assert!(
+            expanded.contains(&format!("{} running…", SPINNER[3])),
+            "expanded body keeps its running line: {expanded}"
+        );
+
+        // Once the call finishes the spinner is replaced by the tool's own glyph in
+        // both states — a finished card must not look like it is still working.
+        app.on_agent_event(AgentEvent::ToolEnd {
+            call_id: "call_shell_run".into(),
+            name: "shell".into(),
+            output: "exit_code: 0\nall tests passed".into(),
+            is_error: false,
+        });
+        let done_expanded = render_text(&mut app, 110, 24);
+        assert!(
+            done_expanded.contains("▾ ▶ shell") && done_expanded.contains("✓ exit 0"),
+            "finished expanded shell must drop the spinner: {done_expanded}"
+        );
+        app.toggle_expanded_tool("call_shell_run".to_string());
+        let done_collapsed = render_text(&mut app, 110, 24);
+        assert!(
+            done_collapsed.contains("▸ ▶ shell"),
+            "finished collapsed shell must drop the spinner: {done_collapsed}"
         );
     }
 
