@@ -667,39 +667,62 @@ fn reply_marker_glyph(number: usize) -> char {
     char::from_digit(number as u32, 36).unwrap_or('•')
 }
 
-/// Map reply anchors onto scrollbar track rows for one frame.
+/// Compute reply markers from a cached anchor slice plus one optional live anchor.
 ///
 /// `anchors` are the transcript rows where each assistant text reply starts,
-/// oldest first, and `number` is assigned bottom-up (newest reply = 1) so the
-/// lowest dot on the track is always the newest answer. Each anchor's track
-/// row is proportional to its content row — the marker travels with the text it
-/// points at as content grows — and when two replies map to the same row the
-/// older one stacks upward so markers never overlap. Anything that would land
-/// above the track is dropped (still reachable by scrolling).
-fn compute_reply_markers(
+/// oldest first, and `live_anchor` is the still-streaming turn's own reply row
+/// when it has one (it is never in the cache yet, and it is the newest anchor).
+/// Numbering is bottom-up (newest reply = 1) so the lowest dot on the track is
+/// always the newest answer. Each anchor's track row is proportional to its
+/// content row — the marker travels with the text it points at as content grows
+/// — and when two replies map to the same row the older one stacks upward so
+/// markers never overlap. Anything that would land above the track is dropped
+/// (still reachable by scrolling).
+///
+/// The walk starts at the tail and stops after `max_markers`, so the render path
+/// borrows the cached `reply_rows` slice instead of cloning and draining a whole
+/// `Vec` every frame. A long session has hundreds of replies and only the newest
+/// handful can be labelled, so both the copy and the walk used to be wasted work
+/// — and a heap allocation — on every redraw.
+fn compute_reply_markers_tail(
     anchors: &[usize],
+    live_anchor: Option<usize>,
+    max_markers: usize,
     total_lines: usize,
     track_y: u16,
     track_h: u16,
 ) -> Vec<ReplyMarker> {
-    if anchors.is_empty() || total_lines == 0 || track_h == 0 {
+    let live = usize::from(live_anchor.is_some());
+    let total_anchors = anchors.len() + live;
+    if total_anchors == 0 || total_lines == 0 || track_h == 0 || max_markers == 0 {
         return Vec::new();
     }
     let content_span = total_lines.saturating_sub(1).max(1) as u64;
     let track_span = u64::from(track_h.saturating_sub(1));
     let top = i32::from(track_y);
     let mut limit = i32::from(track_y) + i32::from(track_h) - 1;
-    let mut markers = Vec::new();
-    for (index, line) in anchors.iter().enumerate().rev() {
-        let number = anchors.len() - index;
-        let proportional = u64::from(track_y) + (*line as u64).min(content_span) * track_span / content_span;
+    // Numbering counts from the tail: the newest anchor is 1, the next is 2, ...
+    // Walking `rank` 0..max_markers picks the anchor at `total_anchors - 1 - rank`.
+    let mut markers = Vec::with_capacity(max_markers.min(total_anchors));
+    for rank in 0..total_anchors.min(max_markers) {
+        let position = total_anchors - 1 - rank;
+        let line = if live_anchor.is_some() && position == anchors.len() {
+            live_anchor.unwrap_or(0)
+        } else {
+            match anchors.get(position) {
+                Some(line) => *line,
+                None => break,
+            }
+        };
+        let number = rank + 1;
+        let proportional = u64::from(track_y) + (line as u64).min(content_span) * track_span / content_span;
         let y = (proportional as i32).min(limit);
         if y < top {
             break;
         }
         markers.push(ReplyMarker {
             number,
-            row: *line,
+            row: line,
             y: y as u16,
         });
         limit = y - 1;
@@ -1800,21 +1823,40 @@ impl App {
     ///
     /// Anchors are the first transcript row of every assistant text reply, oldest first:
     /// the cached static replies plus the live turn's newest text part (which has no cache
-    /// entry yet). `compute_reply_markers` maps each anchor onto the track proportionally to
+    /// entry yet). `compute_reply_markers_tail` maps each anchor onto the track proportionally to
     /// its content row, so a marker sits next to the text it points at and moves with the
     /// content; collisions stack older markers upward and the newest reply stays lowest.
-    fn draw_reply_markers(&mut self, frame: &mut Frame<'_>, anchors: &[usize], total_lines: usize) {
+    fn draw_reply_markers(&mut self, frame: &mut Frame<'_>, live_anchor: Option<usize>, total_lines: usize) {
         let Some(geo) = self.scrollbar else {
             self.reply_markers.clear();
             return;
         };
         // Only the newest MAX_REPLY_MARKERS replies can be labelled; older ones stay
-        // reachable by scrolling.
-        let mut anchors: Vec<usize> = anchors.to_vec();
-        if anchors.len() > MAX_REPLY_MARKERS {
-            anchors.drain(..anchors.len() - MAX_REPLY_MARKERS);
-        }
-        self.reply_markers = compute_reply_markers(&anchors, total_lines, geo.track_y, geo.track_h);
+        // reachable by scrolling. The list is walked from the tail rather than copied
+        // and drained, so a long session costs no heap allocation per frame: the
+        // cached `reply_rows` slice is read in place and the (at most one)
+        // still-streaming anchor is a value, not a clone of the whole list. Reading
+        // the slice here (instead of taking it as an argument) also keeps the borrow
+        // of `self.line_cache` from overlapping the `&mut self` call.
+        let markers = match &self.line_cache {
+            Some(cache) => compute_reply_markers_tail(
+                &cache.reply_rows,
+                live_anchor,
+                MAX_REPLY_MARKERS,
+                total_lines,
+                geo.track_y,
+                geo.track_h,
+            ),
+            None => compute_reply_markers_tail(
+                &[],
+                live_anchor,
+                MAX_REPLY_MARKERS,
+                total_lines,
+                geo.track_y,
+                geo.track_h,
+            ),
+        };
+        self.reply_markers = markers;
         for marker in &self.reply_markers {
             let glyph = reply_marker_glyph(marker.number).to_string();
             frame.render_widget(
@@ -2834,9 +2876,7 @@ impl App {
                 self.undo_coalesce = false;
             }
             // Alt+D and Ctrl+Delete kill the word ahead, into the same kill buffer.
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.delete_word_forward()
-            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => self.delete_word_forward(),
             KeyCode::Delete if ctrl => self.delete_word_forward(),
             // Plain Delete is a forward backspace: one character, undoable, and it
             // ends a typing run so the next character starts a new undo step.
@@ -4074,19 +4114,23 @@ impl App {
             // Anchors: transcript rows where each assistant reply's prose starts, oldest
             // first. The static cache supplies the settled replies; the still-streaming
             // turn contributes its own anchor so the newest reply is marker number 1.
-            let mut anchors: Vec<usize> = self
-                .line_cache
+            //
+            // No allocation on the common path: a long session has hundreds of replies,
+            // and cloning the whole anchor list (then trimming a copy of it inside
+            // `draw_reply_markers`) was two heap allocations per frame for data the
+            // cache already holds. `draw_reply_markers` now reads the cached
+            // `reply_rows` slice in place and walks the newest `MAX_REPLY_MARKERS`
+            // from its tail — the only ones it can label.
+            let live_anchor = self
+                .live
                 .as_ref()
-                .map(|cache| cache.reply_rows.clone())
-                .unwrap_or_default();
-            if let Some(live) = &self.live {
-                if let Some(row) = live_reply_row(live, &live_lines, inner_width) {
-                    anchors.push(static_count + row);
-                }
-            }
+                .and_then(|live| live_reply_row(live, &live_lines, inner_width))
+                .map(|row| static_count + row);
             // Numbered reply markers: every assistant reply gets a clickable dot on the
             // scrollbar track, newest at the bottom (number 1) and older ones stacked up.
-            self.draw_reply_markers(frame, &anchors, total);
+            // `draw_reply_markers` reads the cached `reply_rows` slice in place, so no
+            // anchor list is cloned per frame.
+            self.draw_reply_markers(frame, live_anchor, total);
         } else {
             self.scrollbar = None;
             self.scrollbar_drag = None;
@@ -7525,7 +7569,7 @@ mod tests {
     fn reply_markers_stack_upward_on_collisions() {
         // Three replies near the end of a long transcript: all map to the trailing rows
         // of the track, so the older ones stack upward instead of overlapping.
-        let markers = compute_reply_markers(&[990, 995, 999], 1000, 5, 10);
+        let markers = compute_reply_markers_tail(&[990, 995, 999], None, usize::MAX, 1000, 5, 10);
         assert_eq!(markers.len(), 3);
         assert_eq!(
             markers.iter().map(|m| m.number).collect::<Vec<_>>(),
@@ -7542,17 +7586,52 @@ mod tests {
 
         // Replies filed at the very top of the content have no room above them on the
         // track, so the colliding older markers are dropped rather than pinned off-track.
-        let crowded = compute_reply_markers(&[0, 1, 2], 1000, 5, 10);
+        let crowded = compute_reply_markers_tail(&[0, 1, 2], None, usize::MAX, 1000, 5, 10);
         assert_eq!(crowded.len(), 1, "only the newest fits: {crowded:?}");
         assert_eq!(crowded[0].y, 5, "at the top row of the track");
 
         // A marker past the end of the content clamps to the last track row.
-        let markers = compute_reply_markers(&[2000], 1000, 5, 10);
+        let markers = compute_reply_markers_tail(&[2000], None, usize::MAX, 1000, 5, 10);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].y, 14, "clamped to the bottom of the track");
         // No track rows at all means no markers.
-        assert!(compute_reply_markers(&[0, 10], 100, 5, 0).is_empty());
-        assert!(compute_reply_markers(&[], 100, 5, 10).is_empty());
+        assert!(compute_reply_markers_tail(&[0, 10], None, usize::MAX, 100, 5, 0).is_empty());
+        assert!(compute_reply_markers_tail(&[], None, usize::MAX, 100, 5, 10).is_empty());
+
+        // A long session is capped at MAX_REPLY_MARKERS: hundreds of replies must
+        // not turn into hundreds of markers, and the newest must still be number 1.
+        let long: Vec<usize> = (0..500).map(|index| index * 2).collect();
+        let capped = compute_reply_markers_tail(&long, None, MAX_REPLY_MARKERS, 1000, 5, 10);
+        assert!(
+            capped.len() <= MAX_REPLY_MARKERS,
+            "the marker list is capped: {} markers",
+            capped.len()
+        );
+        assert_eq!(capped[0].number, 1, "the newest reply is still number 1");
+        assert_eq!(
+            capped[0].row, 998,
+            "and it points at the last anchor, not the first"
+        );
+    }
+
+    /// The still-streaming turn's anchor is the newest one and is numbered 1 while
+    /// the cached replies keep counting up behind it.
+    #[test]
+    fn reply_markers_include_the_live_anchor_last() {
+        let markers = compute_reply_markers_tail(&[990, 995], Some(999), MAX_REPLY_MARKERS, 1000, 5, 10);
+        assert_eq!(
+            markers.iter().map(|m| m.number).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the live reply is newest, the cached ones follow"
+        );
+        assert_eq!(markers[0].row, 999, "the live anchor is the bottom marker");
+        assert!(markers.iter().all(|m| m.y >= 5 && m.y <= 14));
+
+        // With no cached replies the live anchor alone is still marker 1.
+        let solo = compute_reply_markers_tail(&[], Some(42), MAX_REPLY_MARKERS, 1000, 5, 10);
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].number, 1);
+        assert_eq!(solo[0].row, 42);
     }
 
     #[tokio::test]

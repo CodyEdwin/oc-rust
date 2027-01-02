@@ -222,6 +222,11 @@ impl MemoryStore {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        // Keep SQLite's page cache small: the default is 2000 KiB (about 2 MiB) per
+        // connection, which is a quarter of this process' whole idle footprint and far
+        // more than a per-project memory table ever needs. -256 = 256 KiB, enough for
+        // the digest query and a couple of writes without spilling to disk.
+        let _ = conn.pragma_update(None, "cache_size", -256);
         conn.execute_batch(PROJECT_SCHEMA)?;
         let project_name = workspace_canon
             .file_name()
@@ -245,6 +250,10 @@ impl MemoryStore {
         // Shared registry of projects (best effort; never blocks memory use).
         let registry_path = data_dir.join("registry.db");
         if let Ok(registry) = Connection::open(&registry_path) {
+            // Same page-cache cap as the project DB: the registry is opened on every
+            // startup and only ever does one upsert, so SQLite's 2 MiB default cache is
+            // pure resident memory for nothing.
+            let _ = registry.pragma_update(None, "cache_size", -256);
             let _ = registry.execute_batch(REGISTRY_SCHEMA);
             let _ = registry.execute(
                 "INSERT INTO projects (key, name, path, db_path, created_at, last_seen_at)
