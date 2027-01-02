@@ -588,6 +588,20 @@ struct ScrollbarGeometry {
     thumb_h: u16,
 }
 
+/// One step on the composer's undo/redo stacks: the draft and cursor position.
+///
+/// Stored as a plain `String` (not a rope or diff) because a prompt is at most a
+/// few hundred characters: a diff structure would cost more memory and more code
+/// than the text it saves. The stacks are capped at [`MAX_UNDO`], so the whole
+/// undo history is bounded regardless of how long the session runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UndoEntry {
+    /// The prompt text at that edit boundary.
+    text: String,
+    /// Where the cursor was, so undo restores the position too, not just the text.
+    cursor: usize,
+}
+
 /// One numbered marker drawn on the chat scrollbar for an assistant text reply.
 ///
 /// Markers are stacked bottom-up in reply order: `number == 1` is the most recent
@@ -630,6 +644,23 @@ const MAX_EXPANDED_TOOLS: usize = 512;
 /// is far more than anyone walks back through with Up, and matches the bound
 /// `push_history` has always applied.
 const MAX_HISTORY: usize = 200;
+
+/// Upper bound on the composer's undo stack.
+///
+/// Each entry is the whole draft at one edit boundary, so the stack is the one
+/// place a long prompt is stored more than once. Sixty-four steps is far more
+/// undoing than a prompt edit ever needs, and the cap — like [`MAX_HISTORY`] and
+/// [`MAX_EXPANDED_TOOLS`] — is what keeps a long session from growing without
+/// bound (Cody Reichenbach's rule: no retained UI state may scale with the
+/// session).
+const MAX_UNDO: usize = 64;
+
+/// Longest single word the composer will move across in one keypress.
+///
+/// A "word" for Ctrl+Left/Right and the delete-word chords is a run of
+/// non-whitespace characters. Capping the scan keeps a pathological 100k-char
+/// run from making one keypress walk the whole buffer.
+const MAX_WORD_SCAN: usize = 4096;
 
 /// Single glyph for a reply marker number: `1`..`9`, then `a`..`z`.
 fn reply_marker_glyph(number: usize) -> char {
@@ -962,6 +993,21 @@ struct App {
     history_pos: Option<usize>,
     /// Draft preserved while history is being browsed.
     history_draft: Vec<char>,
+    /// Composer undo stack: the draft at each edit boundary, oldest first.
+    ///
+    /// Only the prompt is snapshotted — never the transcript — so this is a few
+    /// hundred chars per entry, capped at [`MAX_UNDO`].
+    undo: Vec<UndoEntry>,
+    /// Composer redo stack, filled by undo and cleared by the next edit.
+    redo: Vec<UndoEntry>,
+    /// Text removed by the last kill chord (Ctrl+K / Ctrl+U / Alt+D), for Ctrl+Y.
+    kill_buffer: String,
+    /// True while typing a run of characters that share one undo snapshot.
+    ///
+    /// Set by [`Self::snapshot_undo_typing`] and cleared by every other edit, so
+    /// "hello" undoes as one step while cursor moves and deletes each undo
+    /// separately — and the capped stack is not filled with single letters.
+    undo_coalesce: bool,
     /// Prompts submitted while a turn was running, sent when it finishes.
     queued: std::collections::VecDeque<String>,
     /// Selected row of the `/` autocomplete popup.
@@ -1042,6 +1088,10 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             history_draft: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            kill_buffer: String::new(),
+            undo_coalesce: false,
             queued: std::collections::VecDeque::new(),
             completion: 0,
             catalog_models: Vec::new(),
@@ -1345,26 +1395,214 @@ impl App {
     /// Delete one character before the cursor (Backspace semantics).
     fn backspace(&mut self) {
         if self.cursor > 0 {
+            self.snapshot_undo();
             self.cursor -= 1;
             self.input.remove(self.cursor);
+        }
+    }
+
+    /// Save the prompt as it stands, before an edit that should be undoable.
+    ///
+    /// The snapshot goes on the stack and the redo stack is cleared, the same
+    /// contract as a text editor: a fresh edit discards the redo branch.
+    ///
+    /// Cheap on purpose. A snapshot is the prompt as a `String` (a few hundred
+    /// chars in practice), and the stack is capped at `MAX_UNDO` with the oldest
+    /// entry dropped, so undo can never grow the process' footprint without
+    /// bound — the rule for this codebase is that no retained UI state may grow
+    /// with the session.
+    fn snapshot_undo(&mut self) {
+        let text: String = self.input.iter().collect();
+        if self.undo.last().is_some_and(|entry| entry.text == text) {
+            // Nothing changed since the last snapshot (holding a key that
+            // restores the same text): do not stack duplicates.
+            return;
+        }
+        self.undo.push(UndoEntry {
+            text,
+            cursor: self.cursor,
+        });
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        // A fresh edit invalidates the redo branch and ends any typing run.
+        self.redo.clear();
+        self.undo_coalesce = false;
+    }
+
+    /// Snapshot for a single typed character, coalescing a run of keystrokes.
+    ///
+    /// Typing "hello" should undo as one step, not five: an editor that pushes a
+    /// snapshot per character fills the capped stack with single letters and
+    /// makes Ctrl+_ feel broken. Only the first character of a run snapshots;
+    /// every other edit path clears the flag, so moving the cursor, pasting or
+    /// deleting starts a new undo step.
+    fn snapshot_undo_typing(&mut self) {
+        if self.undo_coalesce {
+            return;
+        }
+        self.snapshot_undo();
+        self.undo_coalesce = true;
+    }
+
+    /// Step the draft back one edit (Ctrl+_ / Ctrl+-).
+    ///
+    /// A no-op when there is nothing to undo: Ctrl+_ on a fresh prompt must not
+    /// clear what was typed.
+    fn undo_edit(&mut self) {
+        let Some(entry) = self.undo.pop() else {
+            return;
+        };
+        let current = UndoEntry {
+            text: self.input.iter().collect(),
+            cursor: self.cursor,
+        };
+        self.redo.push(current);
+        if self.redo.len() > MAX_UNDO {
+            self.redo.remove(0);
+        }
+        self.input = entry.text.chars().collect();
+        self.cursor = entry.cursor.min(self.input.len());
+        // Undo ends the typing run: whatever is typed next is a fresh edit and
+        // must snapshot (and clear the redo branch) like any other edit.
+        self.undo_coalesce = false;
+    }
+
+    /// Step the draft forward again (Ctrl+O) after an undo.
+    fn redo_edit(&mut self) {
+        let Some(entry) = self.redo.pop() else {
+            return;
+        };
+        self.undo.push(UndoEntry {
+            text: self.input.iter().collect(),
+            cursor: self.cursor,
+        });
+        self.input = entry.text.chars().collect();
+        self.cursor = entry.cursor.min(self.input.len());
+        // Same contract as undo: the next keystroke starts a new typing run.
+        self.undo_coalesce = false;
+    }
+
+    /// Index of the start of the word before the cursor (Ctrl+Left, Alt+B).
+    ///
+    /// Word = a run of non-whitespace, so punctuation travels with the word it
+    /// is attached to — the readline convention. The scan is bounded by
+    /// `MAX_WORD_SCAN` so one keypress cannot walk a pathological buffer.
+    fn word_start_before(&self) -> usize {
+        let limit = self.cursor.saturating_sub(MAX_WORD_SCAN);
+        let mut index = self.cursor;
+        while index > limit && self.input[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > limit && !self.input[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    /// Index of the start of the word after the cursor (Ctrl+Right, Alt+F).
+    fn word_start_after(&self) -> usize {
+        let len = self.input.len();
+        let limit = (self.cursor + MAX_WORD_SCAN).min(len);
+        let mut index = self.cursor;
+        while index < limit && !self.input[index].is_whitespace() {
+            index += 1;
+        }
+        while index < limit && self.input[index].is_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    /// Delete the word after the cursor (Alt+D / Ctrl+Delete).
+    fn delete_word_forward(&mut self) {
+        let end = self.word_start_after().min(self.input.len());
+        if end > self.cursor {
+            self.snapshot_undo();
+            self.kill_buffer = self.input[self.cursor..end].iter().collect();
+            self.input.drain(self.cursor..end);
+        }
+    }
+
+    /// Kill to the end of the line (Ctrl+K), storing the text for Ctrl+Y.
+    ///
+    /// On an already-empty tail this kills the newline instead, which is what
+    /// readline does and what makes Ctrl+K able to join two lines.
+    fn kill_to_line_end(&mut self) {
+        let end = self.line_end();
+        let stop = if end > self.cursor {
+            end
+        } else if self.cursor < self.input.len() {
+            // Nothing after the cursor on this line: take the line break.
+            self.cursor + 1
+        } else {
+            return;
+        };
+        self.snapshot_undo();
+        self.kill_buffer = self.input[self.cursor..stop].iter().collect();
+        self.input.drain(self.cursor..stop);
+    }
+
+    /// Kill from the start of the line to the cursor (Ctrl+U), for Ctrl+Y.
+    ///
+    /// Ctrl+U is documented as "clear the prompt", so with text before the
+    /// cursor it kills that span and yank can put it back; on an empty span the
+    /// whole prompt is cleared, which is the old behaviour.
+    fn kill_to_line_start(&mut self) {
+        let start = self.line_start();
+        if start == self.cursor {
+            if self.input.is_empty() {
+                return;
+            }
+            self.snapshot_undo();
+            self.cursor = 0;
+            self.input.clear();
+            return;
+        }
+        self.snapshot_undo();
+        self.kill_buffer = self.input[start..self.cursor].iter().collect();
+        self.input.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    /// Yank the last killed text back at the cursor (Ctrl+Y).
+    fn yank(&mut self) {
+        if self.kill_buffer.is_empty() {
+            return;
+        }
+        let text = self.kill_buffer.clone();
+        self.snapshot_undo();
+        for ch in text.chars() {
+            self.input.insert(self.cursor, ch);
+            self.cursor += 1;
         }
     }
 
     /// Delete the word before the cursor (Ctrl+W / Alt+Backspace style editing).
+    ///
+    /// The removed text goes into the kill buffer, so Ctrl+Y can put it back —
+    /// the readline contract Cody Reichenbach expects from a prompt editor.
     fn delete_word(&mut self) {
-        while self.cursor > 0 && self.input[self.cursor - 1].is_whitespace() {
-            self.cursor -= 1;
-            self.input.remove(self.cursor);
+        let start = self.word_start_before();
+        if start == self.cursor {
+            return;
         }
-        while self.cursor > 0 && !self.input[self.cursor - 1].is_whitespace() {
-            self.cursor -= 1;
-            self.input.remove(self.cursor);
-        }
+        self.snapshot_undo();
+        self.kill_buffer = self.input[start..self.cursor].iter().collect();
+        self.input.drain(start..self.cursor);
+        self.cursor = start;
     }
 
     /// Insert pasted/multi-line text at the cursor, normalizing CRLF/CR to `\n`.
+    ///
+    /// One snapshot for the whole insertion, so undoing a paste removes all of
+    /// it instead of one character at a time.
     fn insert_text(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+        self.snapshot_undo();
         for ch in normalized.chars() {
             if ch == '\t' {
                 for _ in 0..4 {
@@ -2356,9 +2594,15 @@ impl App {
     }
 
     /// Replace the prompt contents and move the cursor to the end.
+    ///
+    /// Wholesale replacement (history recall, restored nudges) starts a fresh
+    /// edit session: the previous draft's undo stack is dropped, because a
+    /// recalled prompt is not an edit of the one being recalled.
     fn set_input(&mut self, text: &str) {
         self.input = text.chars().collect();
         self.cursor = self.input.len();
+        self.undo.clear();
+        self.redo.clear();
     }
 
     /// True when the cursor is on the first logical line (Up can recall history).
@@ -2480,10 +2724,24 @@ impl App {
             KeyCode::Backspace | KeyCode::Char('\u{7f}') | KeyCode::Char('\u{8}') => self.backspace(),
             KeyCode::Char('h') if ctrl => self.backspace(),
             KeyCode::Char('w') if ctrl => self.delete_word(),
-            KeyCode::Char('u') if ctrl => {
-                self.input.clear();
-                self.cursor = 0;
-            }
+            // Ctrl+U kills to the start of the line and keeps it for Ctrl+Y; on a
+            // prompt with nothing before the cursor it still clears the whole
+            // draft, which is the documented "clear prompt" behaviour.
+            KeyCode::Char('u') if ctrl => self.kill_to_line_start(),
+            // Ctrl+K kills to the end of the line (or the line break, so it can
+            // join two lines), and Ctrl+Y yanks the last kill back: the readline
+            // pair every terminal editor has.
+            KeyCode::Char('k') if ctrl => self.kill_to_line_end(),
+            KeyCode::Char('y') if ctrl => self.yank(),
+            // Ctrl+E / Ctrl+A are the readline end-of-line / start-of-line keys
+            // (Emacs habits die hard and OpenCode's editor honours them).
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            // Ctrl+_ and Ctrl+- are the two chords terminals send for "undo".
+            KeyCode::Char('_') if ctrl => self.undo_edit(),
+            KeyCode::Char('-') if ctrl => self.undo_edit(),
+            // Ctrl+O redoes; there is no second chord, so it stays free.
+            KeyCode::Char('o') if ctrl => self.redo_edit(),
             KeyCode::Char('b') if ctrl => {
                 self.show_sidebar = !self.show_sidebar;
                 if self.show_sidebar {
@@ -2549,15 +2807,49 @@ impl App {
             KeyCode::Home => self.cursor = self.line_start(),
             KeyCode::End => self.cursor = self.line_end(),
             KeyCode::Char('j') if ctrl => self.insert_text("\n"),
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
+            // Ctrl+Left / Alt+B and Ctrl+Right / Alt+F walk by word, the way
+            // OpenCode's prompt editor and every readline terminal do.
+            KeyCode::Left if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+                self.cursor = self.word_start_before();
+                self.undo_coalesce = false;
+            }
+            KeyCode::Right if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+                self.cursor = self.word_start_after();
+                self.undo_coalesce = false;
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.cursor = self.word_start_before();
+                self.undo_coalesce = false;
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.cursor = self.word_start_after();
+                self.undo_coalesce = false;
+            }
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.undo_coalesce = false;
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(self.input.len());
+                self.undo_coalesce = false;
+            }
+            // Alt+D and Ctrl+Delete kill the word ahead, into the same kill buffer.
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.delete_word_forward()
+            }
+            KeyCode::Delete if ctrl => self.delete_word_forward(),
+            // Plain Delete is a forward backspace: one character, undoable, and it
+            // ends a typing run so the next character starts a new undo step.
             KeyCode::Delete => {
                 if self.cursor < self.input.len() {
+                    self.snapshot_undo();
                     self.input.remove(self.cursor);
                 }
+                self.undo_coalesce = false;
             }
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 if !c.is_control() {
+                    self.snapshot_undo_typing();
                     self.input.insert(self.cursor, c);
                     self.cursor += 1;
                 }
@@ -5802,6 +6094,217 @@ mod tests {
             app.scroll, app.last_max_scroll,
             "walking history must not have scrolled the chat away"
         );
+    }
+
+    /// Press one key on the app, swallowing the `Result` so a test reads like input.
+    async fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, modifiers)).await.unwrap();
+    }
+
+    /// Type a string into the composer one character at a time.
+    async fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            // A newline is Shift+Enter in the composer (Enter submits the prompt),
+            // so a test that types multi-line text must send the same chord.
+            if ch == '\n' {
+                press(app, KeyCode::Enter, KeyModifiers::SHIFT).await;
+            } else {
+                press(app, KeyCode::Char(ch), KeyModifiers::NONE).await;
+            }
+        }
+    }
+
+    /// The composer contents as a plain `String`, for assertions.
+    fn draft(app: &App) -> String {
+        app.input.iter().collect()
+    }
+
+    /// Typing a run of characters is one undo step, and redo puts it back.
+    ///
+    /// OpenCode's prompt editor (and every readline terminal) coalesces a typing
+    /// run into a single undo step: Ctrl+_ after typing "hello" must clear the
+    /// whole word, not one letter at a time, and redo must return it. The redo
+    /// branch is dropped by the next edit — the standard editor contract.
+    #[tokio::test]
+    async fn composer_undo_and_redo_walk_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "hello").await;
+        assert_eq!(draft(&app), "hello");
+
+        // Ctrl+_ undoes the whole typing run in one step.
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "",
+            "a typing run coalesces into one undo step, like OpenCode's editor"
+        );
+
+        // Ctrl+O redoes it.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "hello", "redo returns the undone text");
+
+        // A separate edit (a backspace) is its own undo step: undo it, then
+        // undo again to reach the pre-typing state.
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE).await;
+        assert_eq!(draft(&app), "hell");
+        press(&mut app, KeyCode::Char('-'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "hello");
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "");
+
+        // A fresh edit discards the redo branch instead of resurrecting old text.
+        type_text(&mut app, "abc").await;
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE).await;
+        press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE).await;
+        assert_eq!(draft(&app), "abX");
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "abX",
+            "redo after a fresh edit must be a no-op, not restore a stale branch"
+        );
+    }
+
+    /// Ctrl+_ on an empty prompt is a no-op: undo must never clear a fresh draft.
+    #[tokio::test]
+    async fn composer_undo_with_nothing_to_undo_keeps_the_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "keep me").await;
+        // Two undos: the first clears the typing run, the second has nothing left.
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "", "the draft stays empty, not resurrected");
+
+        type_text(&mut app, "still here").await;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "still here",
+            "redo with an empty redo stack leaves the text alone"
+        );
+    }
+
+    /// Ctrl+K kills to end of line and Ctrl+Y yanks it back (the readline pair).
+    #[tokio::test]
+    async fn composer_kill_to_line_end_and_yank() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "first line\nsecond").await;
+        // Go to the start of the second line, then kill it.
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE).await;
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "first line\n", "Ctrl+K takes the tail of the line");
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "first line\nsecond", "Ctrl+Y yanks the kill back");
+
+        // Ctrl+K with nothing after the cursor on the line eats the line break
+        // instead, which joins the two lines — the readline behaviour.
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE).await;
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE).await;
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "first linesecond",
+            "Ctrl+K on an empty tail kills the line break and joins the lines"
+        );
+    }
+
+    /// Ctrl+U kills to the start of the line, keeping the text for yank; on an
+    /// empty span it still clears the whole prompt (the old "clear prompt" key).
+    #[tokio::test]
+    async fn composer_ctrl_u_kills_to_line_start_and_still_clears() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "one\ntwo").await;
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "one\n",
+            "Ctrl+U kills only the current line's prefix"
+        );
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "one\ntwo", "the killed prefix comes back");
+
+        // Cursor at the start of a non-empty line: there is no span to kill, so
+        // the whole prompt is cleared, which is the documented "clear prompt"
+        // behaviour Ctrl+U always had.
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            draft(&app),
+            "",
+            "Ctrl+U with the cursor at a line start still clears the prompt"
+        );
+    }
+
+    /// Ctrl+W / Alt+Backspace delete the word before the cursor into the kill
+    /// buffer, and it can be yanked back.
+    #[tokio::test]
+    async fn composer_delete_word_feeds_the_kill_buffer() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "build the parser").await;
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "build the ", "Ctrl+W removes one word");
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(draft(&app), "build the parser", "the word is yankable");
+
+        // Alt+D kills the word ahead of the cursor.
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::ALT).await;
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT).await;
+        assert_eq!(
+            draft(&app),
+            "build the ",
+            "Alt+D kills forward from the cursor into the same buffer"
+        );
+    }
+
+    /// Word navigation: Ctrl+Left/Right and the Alt+B/F readline aliases.
+    #[tokio::test]
+    async fn composer_word_navigation_moves_by_word() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut app, _rx) = new_app(&temp, &workspace);
+
+        type_text(&mut app, "one two  three").await;
+        assert_eq!(app.cursor, 14, "cursor sits at the end");
+
+        press(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(app.cursor, 9, "Ctrl+Left jumps to the start of 'three'");
+        press(&mut app, KeyCode::Left, KeyModifiers::CONTROL).await;
+        assert_eq!(app.cursor, 4, "and then to the start of 'two'");
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::ALT).await;
+        assert_eq!(app.cursor, 0, "Alt+B is the same move");
+
+        press(&mut app, KeyCode::Right, KeyModifiers::CONTROL).await;
+        assert_eq!(app.cursor, 4, "Ctrl+Right walks to the start of 'two'");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT).await;
+        assert_eq!(app.cursor, 9, "Alt+F walks past 'two' and the gap to 'three'");
+
+        // Plain Left/Right still move one character.
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE).await;
+        assert_eq!(app.cursor, 8);
     }
 
     /// The composer's meta line (`Autopilot  Deepseek …  OpenCode`) must hang on its
