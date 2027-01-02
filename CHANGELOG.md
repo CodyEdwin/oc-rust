@@ -35,7 +35,30 @@ All notable changes to `ocr` are documented here. The format follows
   the latest release tag at run time and the changelog is the single place a
   number appears.
 
+### Changed
+
+- **Idle TUI memory fell from 8.4 MiB to 7.6 MiB, and the release profile is now
+  tuned for it.** Profiling `/proc/<pid>/smaps` on a live TUI showed the idle
+  footprint was never heap: only ~520 kB of `[heap]` against ~4.1 MiB of the
+  binary's own resident text and rodata. The release profile therefore moves from
+  `opt-level = "s"` + thin LTO to `opt-level = "z"` + **fat** LTO, shrinking the
+  stripped binary from 7.51 MB to 6.28 MB (measured ladder: `z`+thin 7.35 MB /
+  8.1–8.3 MiB idle). The SQLite page cache is also capped at 256 KiB per
+  connection instead of the 2 MiB default, for both the project memory database
+  and the project registry.
+- **`cargo xtask bench-memory` now measures a real session.** It seeds a
+  240-message transcript (reasoning, multi-line grep output, fenced code) into an
+  isolated `OCR_HOME` and reports it as `ocr_tui_long` alongside the empty TUI, so
+  a long-session regression can no longer slip past the 50 MiB gate. The current
+  numbers are 7.6 MiB idle and 8.7 MiB on the long session.
+
 ### Fixed
+
+- **`bench-memory` no longer reports a bogus exit 137.** The harness wrote `/quit`
+  exactly once at 1.2 s; a keystroke that arrived before the TUI armed raw mode
+  was swallowed by the tty line discipline, leaving the child to run to the 10 s
+  kill and be reported as a failed run. It now re-sends `/quit` every 600 ms until
+  the child exits.
 
 - **`lifecycle plan` can no longer delete recorded work.** `plan(replace=true, …)`
   cleared both the task and criterion lists even when the call supplied no

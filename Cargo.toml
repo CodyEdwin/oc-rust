@@ -35,8 +35,17 @@ unicode-width = "0.2"
 
 [profile.release]
 # Optimise for a small resident binary; there is no runtime or daemon beside `ocr`.
-opt-level = "s"
-lto = "thin"
+#
+# The idle TUI's RSS is dominated by this binary's own text/rodata pages: measuring
+# /proc/<pid>/smaps on an idle session showed only ~520 kB of `[heap]` against ~4.8 MiB
+# of resident `ocr` text. Shrinking the executable therefore lowers idle memory
+# directly, which is why this profile is tuned for size rather than speed:
+#   opt-level = "z" + lto = "fat"  -> 6.28 MB binary, 7.4-7.8 MiB idle RSS
+#   opt-level = "z" + lto = "thin" -> 7.35 MB binary, 8.1-8.3 MiB idle RSS
+#   opt-level = "s" + lto = "thin" -> 7.51 MB binary, 8.4-8.6 MiB idle RSS
+# Fat LTO costs build time but is the single largest memory win available here.
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

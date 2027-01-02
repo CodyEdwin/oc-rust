@@ -417,7 +417,8 @@ fn bench_tui(
     let mut master = pty.master;
     let mut peak = 0u64;
     let mut last_rss = 0u64;
-    let mut sent_quit = false;
+    let mut last_quit = Instant::now();
+    let mut quit_attempts = 0u32;
     let mut exit_code = -1;
     let mut rusage_peak = 0u64;
     let mut cpu = 0.0f64;
@@ -438,10 +439,18 @@ fn bench_tui(
                 Err(_) => break,
             }
         }
-        if !sent_quit && start.elapsed() > Duration::from_millis(1200) {
+        // Ask the TUI to quit once it has had time to start. Repeated every 600 ms
+        // rather than written exactly once: a `/quit` that lands before raw mode is
+        // armed is swallowed by the tty line discipline, which used to leave the
+        // child running until the 10 s kill and report a bogus exit 137.
+        if start.elapsed() > Duration::from_millis(1200)
+            && quit_attempts < 8
+            && last_quit.elapsed() >= Duration::from_millis(600)
+        {
             let _ = master.write_all(b"/quit\r");
             let _ = master.flush();
-            sent_quit = true;
+            quit_attempts += 1;
+            last_quit = Instant::now();
         }
         let mut status = 0i32;
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -477,6 +486,82 @@ fn bench_tui(
     })
 }
 
+/// Seed a long, realistic transcript into an isolated bench home so the long-session
+/// sample resumes it (the TUI picks `latest_for(workspace)`).
+///
+/// The shape mirrors a real auto-resumed chat: user prompts, assistant reasoning and
+/// prose, and tool calls with wrapped output. Sizes are chosen so wrapping produces
+/// several thousand transcript rows — enough that any per-frame full-transcript scan
+/// or clone would show up in RSS or CPU. Pure JSON writing: no dependency on
+/// ocr-session, so the benchmark stays independent of the code it measures.
+fn seed_long_session(home: &Path, workspace: &Path) -> Result<()> {
+    const TURNS: usize = 120;
+    let sessions = home.join("data/sessions");
+    fs::create_dir_all(&sessions)?;
+    let id = "ses_bench0000000000000000000000long";
+    let directory = std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string();
+    let mut log = String::new();
+    let mut messages = 0u64;
+    for turn in 0..TURNS {
+        let user = serde_json::json!({
+            "id": format!("msg_u{turn:04}"),
+            "role": "user",
+            "created_at": "2027-01-01T00:00:00Z",
+            "parts": [{ "type": "text", "text":
+                format!("Turn {turn}: explain how the workspace cache in crate {} invalidates when the config changes, and show the code that does it.", turn % 7) }],
+        });
+        log.push_str(&serde_json::to_string(&user)?);
+        log.push('\n');
+        messages += 1;
+
+        // A tool call with multi-line output, the way real sessions are dominated by them.
+        let mut output = String::new();
+        for line in 0..12 {
+            output.push_str(&format!(
+                "crates/ocr-config/src/lib.rs:{:04}: pub fn cache_entry_{:02}(key: &str) -> Option<&'static str> {{ /* wrapped line padding padding padding */ }}\n",
+                100 + line * 17,
+                line
+            ));
+        }
+        let assistant = serde_json::json!({
+            "id": format!("msg_a{turn:04}"),
+            "role": "assistant",
+            "created_at": "2027-01-01T00:00:01Z",
+            "model": "deepseek-v4.1-flash",
+            "provider": "opencode-go",
+            "parts": [
+                { "type": "reasoning", "text":
+                    format!("The question is about cache invalidation in crate {}. I should check how the store keys entries and where invalidation happens before answering.", turn % 7) },
+                { "type": "tool", "call_id": format!("call_{turn:04}"), "name": "grep",
+                  "input": { "pattern": "cache_entry", "path": "crates/" },
+                  "output": output, "status": "completed" },
+                { "type": "text", "text":
+                    format!("In crate {} the cache is keyed by the config file's mtime and size, so any edit to `opencode.json` invalidates every entry. `cache_entry_{:02}` looks up the key in a `HashMap` that is rebuilt on the next `load_config` call, which is why a changed config is picked up without a restart.\n\n```rust\nfn invalidate_if_stale(meta: &Meta, cached: &mut Option<Cache>) {{\n    if cached.as_ref().is_some_and(|c| c.mtime != meta.mtime) {{ *cached = None; }}\n}}\n```\n\nThat covers turn {turn}.", turn % 7, turn % 12) },
+            ],
+            "usage": { "input_tokens": 1200, "output_tokens": 320, "cache_read_tokens": 900, "cache_write_tokens": 40 },
+        });
+        log.push_str(&serde_json::to_string(&assistant)?);
+        log.push('\n');
+        messages += 1;
+    }
+    fs::write(sessions.join(format!("{id}.jsonl")), log)?;
+    let meta = serde_json::json!({
+        "id": id,
+        "title": "Long-session memory benchmark",
+        "directory": directory,
+        "created_at": "2027-01-01T00:00:00Z",
+        "updated_at": "2027-01-02T00:00:00Z",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "autopilot",
+        "message_count": messages,
+    });
+    fs::write(sessions.join(format!("{id}.json")), serde_json::to_string(&meta)?)?;
+    Ok(())
+}
+
 /// Default memory gate reused by `cargo xtask release`: the same benchmark a
 /// human would run, at the 50 MiB idle ceiling, so a release cannot skip it.
 pub(crate) fn bench_memory_defaults() -> Result<()> {
@@ -496,9 +581,17 @@ fn bench_memory(ocr: Option<PathBuf>, compare_opencode: bool, limit_mib: f64, js
     let _ = fs::remove_dir_all(&bench_home);
     fs::create_dir_all(&bench_home)?;
 
+    // Immutable, cold samples: an empty TUI start and a one-shot `ocr --version`.
     let tui = bench_tui("ocr_tui", &ocr, &["tui"], &root, &bench_home)?;
     let version = bench_oneshot("ocr_version", &ocr, &["--version"], &root)?;
-    let mut results = vec![tui, version];
+    // Warm sample: the same binary resuming a seeded long transcript. Nothing used
+    // to measure this, so a regression that only showed up on real sessions (the
+    // case the memory budget actually protects) could slip through the gate.
+    let long_home = bench_home.join("long-home");
+    fs::create_dir_all(&long_home)?;
+    seed_long_session(&long_home, &root)?;
+    let long = bench_tui("ocr_tui_long", &ocr, &["tui"], &root, &long_home)?;
+    let mut results = vec![tui, version, long];
     if compare_opencode {
         if let Some(opencode) = find_on_path("opencode") {
             let home = bench_home.join("opencode-home");
